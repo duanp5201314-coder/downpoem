@@ -67,10 +67,10 @@ try {
  [IO.File]::Copy((Join-Path $cache 'river.exe'),(Join-Path $dir 'River.exe'),$false)
  $pins=@{
   'runtime/mihomo.exe'='ab30f18dbe4daa7923ce119287e6493c190a63eb18ca12ecbc00ab2549ae7a89'
-  'runtime/resources/ASN.mmdb'='e8cede591d160c88646a255db7f25da9088bbc9fcf8a3301425e375da07f462b'
-  'runtime/resources/Country.mmdb'='c03dce77031b24ae3fe1aa1c2206cedf8cbbbd0b563002f6e83f71d72a8584aa'
-  'runtime/resources/geoip.dat'='51f2d65dc6427334235b09e1477963c087241d25f0c16bbf9da744d1f4b51013'
-  'runtime/resources/geosite.dat'='346e6ea9fe56ad1d72d5b1b9a91cd849fdfae705c09c4c2619e283d53e7fbf4d'
+  'runtime/resources/ASN.mmdb'='c9d3c3f57a9dc394e754094f5ff8d596857066efd4a5a862afe817bc97b98f66'
+  'runtime/resources/Country.mmdb'='83d74f5ddede7aa8a842e4025318f5428e06db969593a9210b92c80b17c09c1d'
+  'runtime/resources/geoip.dat'='0c4d0fa776ca4b35daa40b49ab5d8dde48295c488a51643575936a94d6b56d63'
+  'runtime/resources/geosite.dat'='8013bf08212e9cef6ce714457f6cf8b3608a026f4b5b2bd16b0722ce091d2268'
  }
  [IO.Directory]::CreateDirectory((Join-Path $dir 'runtime/resources'))|Out-Null
  $artifacts=[ordered]@{}
