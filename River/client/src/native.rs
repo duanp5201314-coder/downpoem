@@ -538,6 +538,10 @@ impl View {
                 }
             }
         }
+        #[cfg(not(feature = "preview"))]
+        if complete {
+            if let Some(link) = &app.worker.link { link.first_frame(); }
+        }
         // A clipped device can report zero rows. A failed DIB allocation
         // or a transient device failure must never tear down a live tunnel.
         // Retry just once, then wait for normal input, resize or worker data.

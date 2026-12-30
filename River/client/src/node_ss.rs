@@ -293,6 +293,7 @@ fn parse_ssr(body: &str, mut name: String) -> Result<Value> {
     let password = text64(&encoded)?;
     let obfs = field()?.trim_end_matches("_compatible");
     let cipher = field()?;
+    ensure!(!cipher.eq_ignore_ascii_case("chacha20"), "随附内核不支持旧版 SSR chacha20，请使用兼容的节点");
     let protocol = field()?.trim_end_matches("_compatible");
     let port = field()?;
     let server = field()?;
@@ -333,7 +334,6 @@ fn parse_ssr(body: &str, mut name: String) -> Result<Value> {
                 | "rc4"
                 | "rc4-md5"
                 | "rc4-md5-6"
-                | "chacha20"
                 | "chacha20-ietf"
                 | "salsa20"
         ),
@@ -363,6 +363,21 @@ fn parse_ssr(body: &str, mut name: String) -> Result<Value> {
         }
     }
     Ok(node)
+}
+
+// Verify that removing an unsupported method never converts a share link
+// into another method or rejects the similarly named supported alternative.
+pub(crate) fn check_bundled_methods() -> Result<()> {
+    for (method, supported) in [("chacha20", false), ("chacha20-ietf", true)] {
+        let body = URL_SAFE_NO_PAD.encode(format!("node.invalid:443:origin:{method}:plain:eA"));
+        let node = parse(&format!("ssr://{body}"));
+        if supported {
+            ensure!(node?["cipher"].as_str() == Some(method));
+        } else {
+            ensure!(node.is_err());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

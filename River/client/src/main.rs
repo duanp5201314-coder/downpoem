@@ -224,6 +224,11 @@ fn main() {
     }
     if let Err(e) = run() {
         #[cfg(not(feature = "preview"))]
+        if release_update::awaiting_restart() {
+            // The retiring desktop will observe EOF and perform rollback.
+            std::process::exit(2);
+        }
+        #[cfg(not(feature = "preview"))]
         if trial_key(std::env::args_os().skip(1)).is_some() {
             // run() already returned, so all worker, service and tray owners were dropped.
             std::process::exit(trial::failure_code(&e));
@@ -274,6 +279,9 @@ fn run() -> Result<(), String> {
     let _directory_guard = platform::lock_library(&dir)?;
     #[cfg(not(feature = "preview"))]
     if normal {
+        let image = std::env::current_exe().map_err(|_| "无法定位 River 程序")?;
+        release_update::recover_startup(&image, updated_launch())
+            .map_err(|_| "检测到中断的更新，未能安全恢复。请保留更新目录，在停核后使用 previous 中的完整备份或重新完整解压。")?;
         return continuity::start(dir, _directory_guard, owner, updated_launch(),
             silent_arg(std::env::args_os().skip(1)), incoming_uri.is_some());
     }

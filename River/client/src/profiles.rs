@@ -606,7 +606,7 @@ pub(crate) fn read_index(index: &Path) -> Result<Catalog> {
 pub(crate) fn core_dir(dir: &Path, exe: &Path) -> PathBuf {
     // Separate cache, GEO files and profile state from custom and older cores.
     dir.join(if crate::bundle::bundled(exe) {
-        "core-bundled-017-full1"
+        "core-bundled-017-full5"
     } else {
         "core"
     })

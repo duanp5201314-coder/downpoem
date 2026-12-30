@@ -49,7 +49,15 @@ $files=Get-ChildItem -File -Recurse -LiteralPath (Join-Path $src 'src') -Filter 
 if(($files | Where-Object {$_.Name -eq 'detached_mrs.rs'}) -or (Select-String -LiteralPath $files.FullName -SimpleMatch 'detached_mrs')){throw 'Disallowed module'}
 $sourceHash=@($files|ForEach-Object {[pscustomobject]@{file=$_.FullName.Substring($src.Length+1);sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}})
 $sourceHash|ConvertTo-Json|Set-Content -LiteralPath "$dir/source.json" -Encoding utf8
-$projectHash=@('Cargo.toml','Cargo.lock','build.rs','river.manifest'|ForEach-Object {
+# Include the locally adapted glyph backend and its manifest in the build identity.
+$vendored=@(Get-ChildItem -File -Recurse -Force -LiteralPath (Join-Path $src 'vendor') |
+ Sort-Object -Property FullName | ForEach-Object {
+ if($_.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Linked dependency file'}
+ $_.FullName.Substring($src.Length+1)
+})
+if($vendored -notcontains 'vendor\ab_glyph\Cargo.toml'){throw 'Missing font backend'}
+$manifest=@('Cargo.toml','Cargo.lock','build.rs','river.manifest')+$vendored
+$projectHash=@($manifest|ForEach-Object {
  [pscustomobject]@{file=$_;sha256=(Get-FileHash -LiteralPath (Join-Path $src $_) -Algorithm SHA256).Hash.ToLowerInvariant()}
 })
 $projectHash|ConvertTo-Json|Set-Content -LiteralPath "$dir/project.json" -Encoding utf8
@@ -66,7 +74,7 @@ try {
  Invoke-RiverBuildStep 'desktop' 'river'
  [IO.File]::Copy((Join-Path $cache 'river.exe'),(Join-Path $dir 'River.exe'),$false)
  $pins=@{
-  'runtime/mihomo.exe'='ab30f18dbe4daa7923ce119287e6493c190a63eb18ca12ecbc00ab2549ae7a89'
+  'runtime/mihomo.exe'='c71bde2f994cdaf7b59d540f129cca6979a17d3c6041152809a7ae0b75bcf478'
   'runtime/resources/ASN.mmdb'='c9d3c3f57a9dc394e754094f5ff8d596857066efd4a5a862afe817bc97b98f66'
   'runtime/resources/Country.mmdb'='83d74f5ddede7aa8a842e4025318f5428e06db969593a9210b92c80b17c09c1d'
   'runtime/resources/geoip.dat'='0c4d0fa776ca4b35daa40b49ab5d8dde48295c488a51643575936a94d6b56d63'

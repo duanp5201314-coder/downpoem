@@ -421,7 +421,8 @@ impl River {
     /// The default path owns no timer or idle thread. At most one download
     /// may be active, and an update cannot change a live or authorized session.
     pub(crate) fn schedule_tick(&mut self) -> u32 {
-        if self.importing
+        if self.worker.link_lost()
+            || self.importing
             || self.busy
             || (!self.park && (self.editor.is_some() || self.dialog.is_some()))
         {

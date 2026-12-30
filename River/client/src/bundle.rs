@@ -108,6 +108,7 @@ fn previous_bundle(path: &Path) -> bool {
             | "river-0.1.7-full.2-windows-x64"
             | "river-0.1.7-full.3-windows-x64"
             | "river-0.1.7-full.4-windows-x64"
+            | "river-0.1.7-full.5-windows-x64"
     ) {
         return true;
     }
@@ -156,8 +157,9 @@ pub(crate) fn version_differs(reported: &str) -> bool {
 }
 
 pub(crate) fn check_policy() -> Result<()> {
-    ensure!(!version_differs("v1.19.35") && !version_differs("1.19.35"));
-    ensure!(version_differs("v1.19.34") && version_differs("v1.19.35-custom"));
+    crate::node_ss::check_bundled_methods()?;
+    ensure!(!version_differs("v1.19.35-river.5") && !version_differs("1.19.35-river.5"));
+    ensure!(version_differs("v1.19.35") && version_differs("v1.19.35-custom"));
     ensure!(!version_differs("") && version_differs("v1.19.350"));
     let own_exe = std::env::current_exe()?;
     ensure!(verified_core(&own_exe).is_err(), "不匹配的内核未被拦截");

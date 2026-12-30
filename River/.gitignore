@@ -13,6 +13,9 @@
 *.key
 *.pem
 *.pfx
+*.dpapi
+*.p12
+*.p8
 *.db
 *.mmdb
 *.dat

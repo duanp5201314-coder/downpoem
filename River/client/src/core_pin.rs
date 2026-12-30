@@ -15,9 +15,9 @@ use windows_sys::Win32::{
 
 
 use crate::local_file::Input;
-const CORE_SHA256: &str = "ab30f18dbe4daa7923ce119287e6493c190a63eb18ca12ecbc00ab2549ae7a89";
-pub(crate) const EXPECTED_VERSION: &str = "1.19.35";
-const EXPECTED_BYTES: u64 = 61_208_576;
+const CORE_SHA256: &str = "c71bde2f994cdaf7b59d540f129cca6979a17d3c6041152809a7ae0b75bcf478";
+pub(crate) const EXPECTED_VERSION: &str = "1.19.35-river.5";
+const EXPECTED_BYTES: u64 = 50_339_328;
 
 pub(crate) fn verified_core(path: &Path) -> Result<Input> {
     // Bind verification to the same file and directory handles held through spawn.

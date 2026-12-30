@@ -53,6 +53,9 @@ def main():
     assert len(frames)==78 and len({(m['w'],m['h'],m['scale']) for m in frames})==7
     assert sum(m['h']*m['w'] for m in frames[:70])==84211770
     proof=check['damage_check']
+    fonts=proof['fonts']
+    assert fonts['latin'] is True and fonts['truncated_rejected']==fonts['embedded']>0
+    assert isinstance(fonts['cjk'],bool) and isinstance(fonts['icons'],bool)
     assert proof['compared']==156 and proof['pixels']==156*763*563
     assert proof['partial']>=64 and proof['identical']>=4 and proof['failures_injected']==4
     assert 12<=proof['sparse']<=proof['partial'] and proof['rows_omitted_from_envelope']>0

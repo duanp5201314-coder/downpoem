@@ -55,13 +55,21 @@ impl Snapshot {
 pub(super) struct Desktop {
     pub(super) input:ChildStdin,
     pub(super) child:Child,
-    output:Option<ChildStdout>,
+    pub(super) output:Option<ChildStdout>,
 }
 
 pub(super) enum Notice {
     Activity,
+    WorkerEnded,
     Message(u64,Frame),
     Lost(u64),
+}
+
+pub(super) struct WorkerGuard(pub(super) Sender<Notice>);
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        let _=self.0.send(Notice::WorkerEnded);
+    }
 }
 
 impl Desktop {
@@ -133,8 +141,14 @@ fn launch(path:&Path,expected:&str,boot:&Boot)->Result<Desktop>{
     ensure!(crate::core_pin::sha256(image.file())?==expected);
     Desktop::open(path,DESKTOP,boot,Duration::from_secs(15))
 }
+pub(super) fn shutting_down() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics,SM_SHUTTINGDOWN};
+    // SAFETY: this system metric does not retain or accept any pointer.
+    unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+}
 fn recover(path:&Path,hash:&str,boot:&Boot,attempts:&mut usize,active:bool)->Result<Desktop>{
     loop {
+        ensure!(!shutting_down(), "系统正在结束会话");
         *attempts+=1;
         // Do not enter a tight crash loop. When a network session is still
         // active, waiting for an explicit user choice keeps it under control.
@@ -148,7 +162,11 @@ fn recover(path:&Path,hash:&str,boot:&Boot,attempts:&mut usize,active:bool)->Res
             if result!=IDRETRY {thread::sleep(Duration::from_secs(10));}
             *attempts=1;
         }
-        if let Ok(next)=launch(path,hash,&boot.next()){return Ok(next);}
+        #[cfg(not(feature="preview"))]
+        if crate::release_update::recover_owner(path,hash).is_err() { continue; }
+        if !shutting_down() {
+            if let Ok(next)=launch(path,hash,&boot.next()){return Ok(next);}
+        }
     }
 }
 
@@ -200,13 +218,16 @@ pub(super) fn run(dir:PathBuf,boot:Boot)->Result<Option<Desktop>> {
     let wake=Wake::for_host(move||{let _=signal.send(Notice::Activity);});
     // The only production worker. Its job handles, TUN session and Proxy live
     // for the entire session, outside all generations of desktop windows.
-    let worker=Worker::new(dir,wake.clone());
-    let session=Session{desktop,hash,worker,wake,tx,rx,state:Snapshot::default()};
+    let worker=Worker::monitored(dir,wake.clone(),WorkerGuard(tx.clone()));
+    let session=Session{desktop,hash,worker,wake,tx,rx,state:Snapshot::default(),
+        confirm_restart:boot.after_update && crate::release_update::awaiting_restart()};
     supervise(session, |body,state| candidate(&path,body,&boot,state),
-        |hash,attempts,active| recover(&path,hash,&boot,attempts,active))
+        |hash,attempts,active| recover(&path,hash,&boot,attempts,active),
+        |hash| crate::release_update::recover_owner(&path,hash))
 }
 
 pub(super) struct Session {
+    pub confirm_restart:bool,
     pub desktop:Desktop,
     pub hash:String,
     pub worker:Worker,
@@ -222,8 +243,10 @@ pub(super) fn supervise(
     session:Session,
     mut stage:impl FnMut(&[u8],&Snapshot)->Result<(Desktop,String)>,
     mut reopen:impl FnMut(&str,&mut usize,bool)->Result<Desktop>,
+    mut settle:impl FnMut(&str)->Result<()>,
 )->Result<Option<Desktop>> {
-    let Session{mut desktop,mut hash,worker,wake,tx,rx,mut state}=session;
+    let Session{mut desktop,mut hash,worker,wake,tx,rx,mut state,confirm_restart}=session;
+    let mut warn_pending=false;
     let mut epoch=0u64;
     let mut recovery=0;
     'session:loop {
@@ -233,13 +256,18 @@ pub(super) fn supervise(
             // The candidate failed between admission and activation. Never
             // drop the running worker just because its window went away.
             drop(desktop);
+            if shutting_down() { return Ok(None); }
             desktop=reopen(&hash,&mut recovery,state.ready.is_some())?;
             continue;
+        }
+        if warn_pending {
+            let warning=Event::Error("桌面已切换，但更新记录未归档。请保留更新目录，暂勿再次更新。".into());
+            warn_pending=event(&mut desktop.input,&warning).is_err();
         }
         let mut tracking=false;
         let mut previous=(false,0u16);
         let mut standby=None;
-        loop {
+        'connected:loop {
             let notice=if tracking {
                 let sample=worker.launch.display_sample();
                 if previous!=sample {
@@ -254,26 +282,41 @@ pub(super) fn supervise(
                 }
             } else {rx.recv()?};
             match notice {
+                // An ordinary shutdown drops the worker and immediately
+                // returns. Reaching this arm means it vanished on its own.
+                Notice::WorkerEnded=>return Ok(None),
                 Notice::Lost(id) if id==epoch=>break,
                 Notice::Activity if standby.is_none()=>{
                     while let Ok(mut e)=worker.rx.try_recv(){
                         if matches!(e,Event::Done|Event::StartFailed(..)|Event::StartCancelled) && tracking {
                             tracking=false;
-                            if send(&mut desktop.input,PROGRESS,&[0,0,0]).is_err(){state.observe(&e);break;}
+                            if send(&mut desktop.input,PROGRESS,&[0,0,0]).is_err(){state.observe(&e);break 'connected;}
                             previous=(false,0);
                         }
                         state.observe(&e);
                         if !scope.scope.observe(&mut e){continue;}
-                        if event(&mut desktop.input,&e).is_err(){break;}
+                        if event(&mut desktop.input,&e).is_err(){break 'connected;}
                     }
                 }
                 Notice::Message(id,(k,body)) if id==epoch=>{
-                    if k==EXIT {return Ok(None);}
+                    if k==EXIT {
+                        // Confirm completion of the worker's cleanup attempt,
+                        // not success of any external proxy/service operation.
+                        let receipt=body==EXIT_RECEIPT;
+                        drop(scope);
+                        drop(worker);
+                        if receipt { let _=send(&mut desktop.input,EXIT,EXIT_RECEIPT); }
+                        return Ok(None);
+                    }
                     if standby.is_some() {
                         if k==REPLACED {break;}
                         continue;
                     }
                     match k {
+                        PAINTED if body.is_empty()=>{
+                            #[cfg(not(feature="preview"))]
+                            if confirm_restart { crate::release_update::restart_ready(); }
+                        }
                         ACTION=>{
                             match dispatch(&worker,&mut scope,&wake,&body,&mut desktop.input) {
                                 Ok(start)=>tracking|=start,
@@ -295,7 +338,13 @@ pub(super) fn supervise(
                                 standby=stage(&body,&state).ok();
                             }
                             let result=if standby.is_some(){ACCEPT}else{REFUSE};
-                            if send(&mut desktop.input,result,&[]).is_err(){break;}
+                            if send(&mut desktop.input,result,&[]).is_err(){
+                                // The old desktop cannot commit without ACCEPT.
+                                // An unadmitted candidate must not receive BEGIN
+                                // while its files may be getting rolled back.
+                                drop(standby.take());
+                                break;
+                            }
                         }
                         REPLACED=>break,
                         _=>{let _=event(&mut desktop.input,&Event::Error("已忽略不支持的桌面请求。".into()));}
@@ -307,8 +356,25 @@ pub(super) fn supervise(
         // All old generation messages, including late EOFs, are fenced out.
         // Never send Stop, release the job or run Proxy::recover here.
         drop(scope);
-        let _=desktop.child.wait();
+        drop(desktop.input);
+        // If the last window is slow to exit, do not reopen it during logoff.
+        // Once the handle is signalled it is safe to collect it without blocking.
+        while !shutting_down() {
+            if crate::signal::wait(&[desktop.child.as_raw_handle()],200)?.is_some() {
+                let _=desktop.child.wait();
+                break;
+            }
+            // A disconnected user may need time to read the warning. Keep
+            // the latest snapshot without queuing an unbounded traffic log
+            // or accepting further commands from a stale generation.
+            if rx.try_iter().take(256).any(|n|matches!(n,Notice::WorkerEnded)) { return Ok(None); }
+            for event in worker.rx.try_iter().take(256) {state.observe(&event);}
+        }
+        if shutting_down() { return Ok(None); }
         if let Some((next,next_hash))=standby {
+            // The old UI may have exited between ACCEPT and archiving
+            // pending. Only the owner knows this candidate was admitted.
+            warn_pending=settle(&next_hash).is_err();
             desktop=next;
             hash=next_hash;
             recovery=0;

@@ -6,7 +6,7 @@ import copy, json, subprocess as sp
 from gate import Runner,sha,plain_file
 from fixtures.check_backup import protect
 
-PIN="ab30f18dbe4daa7923ce119287e6493c190a63eb18ca12ecbc00ab2549ae7a89"
+PIN="c71bde2f994cdaf7b59d540f129cca6979a17d3c6041152809a7ae0b75bcf478"
 
 def produce(root,sources,app,app_sha,core,remote,nodes,expected,save,guard):
     check=root/'供应文件 场景'

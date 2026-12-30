@@ -1,5 +1,5 @@
 //! Only trust stable Full releases from the fixed public GitHub repository.
-//! Asset digests check integrity against GitHub metadata, not a publisher signature.
+//! A newer release also needs an independently verified publisher signature.
 use crate::core_pin::sha256;
 use anyhow::{anyhow, ensure, Result};
 use reqwest::{blocking::{Client, Response}, redirect::Policy, StatusCode};
@@ -17,6 +17,7 @@ const LATEST: &str = "https://api.github.com/repos/duanp5201314-coder/downpoem/r
 const DOWNLOAD: &str = "https://github.com/duanp5201314-coder/downpoem/releases/download";
 const MAX_ZIP: u64 = 256 * 1024 * 1024;
 const INVALID: &str = "GitHub 正式版信息不完整或格式不受支持。";
+pub(super) const UNSIGNED: &str = "更新包缺少有效的发布签名，已停止更新。";
 const NETWORK: &str = "无法从 GitHub 获取更新，请检查网络后重试。";
 const CORRUPT: &str = "更新文件大小或 SHA-256 校验失败，已停止更新。";
 
@@ -28,6 +29,7 @@ pub(super) struct Release {
     pub digest: String,
     checksum_size: u64,
     checksum_digest: String,
+    signature_digest: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -79,7 +81,14 @@ fn parse(metadata: Metadata) -> Result<Release> {
     };
     let (size, digest) = asset(&name, MAX_ZIP)?;
     let (checksum_size, checksum_digest) = asset(&format!("{name}.sha256"), 1024)?;
-    Ok(Release { tag, name, size, digest, checksum_size, checksum_digest })
+    // Previous releases remain readable for the version comparison only.
+    let sig_name = format!("{name}.sig");
+    let signature_digest = if metadata.assets.iter().any(|a| a.name == sig_name) {
+        let (length, hash) = asset(&sig_name, 64)?;
+        ensure!(length == 64, UNSIGNED);
+        Some(hash)
+    } else { None };
+    Ok(Release { tag, name, size, digest, checksum_size, checksum_digest, signature_digest })
 }
 
 fn allowed_redirect(url: &Url) -> bool {
@@ -140,9 +149,13 @@ pub(super) fn latest() -> Result<Release> {
 }
 
 pub(super) fn check() -> Result<Option<Release>> {
-    let current = version(super::CURRENT_TAG).ok_or_else(|| anyhow!(INVALID))?;
-    let release = latest()?;
+    offer(latest()?, super::CURRENT_TAG)
+}
+
+fn offer(release: Release, current_tag: &str) -> Result<Option<Release>> {
+    let current = version(current_tag).ok_or_else(|| anyhow!(INVALID))?;
     let newer = version(&release.tag).ok_or_else(|| anyhow!(INVALID))? > current;
+    ensure!(!newer || release.signature_digest.is_some(), UNSIGNED);
     Ok(newer.then_some(release))
 }
 
@@ -164,6 +177,13 @@ pub(super) fn download(release: &Release, destination: &Path, progress: impl Fn(
     get(&client, &format!("{url}.sha256"), release.checksum_size, 20)?
         .read_to_end(&mut sidecar).map_err(|_| anyhow!(NETWORK))?;
     verify_checksum(release, &sidecar)?;
+    let expected = release.signature_digest.as_deref().ok_or_else(|| anyhow!(UNSIGNED))?;
+    let mut sig = Vec::with_capacity(64);
+    get(&client, &format!("{url}.sig"), 64, 20)?
+        .read_to_end(&mut sig).map_err(|_| anyhow!(NETWORK))?;
+    ensure!(sig.len() == 64 && sha256(&sig[..])? == expected, UNSIGNED);
+    super::signature::verify(&release.tag, &release.name, release.size, &release.digest, &sig)
+        .map_err(|_| anyhow!(UNSIGNED))?;
     let mut response = get(&client, &url, release.size, 180)?;
     let mut file = OpenOptions::new().read(true).write(true).create_new(true)
         .share_mode(0).open(destination).map_err(|_| anyhow!("无法新建更新文件，请检查目录权限。"))?;
@@ -213,6 +233,22 @@ pub(super) fn offline_check() -> Result<()> {
             assets: vec![asset(NAME, zip)?, asset(&format!("{NAME}.sha256"), sidecar.as_bytes())?] })
     };
     let release = parse(sample()?)?;
+    ensure!(release.signature_digest.is_none());
+    ensure!(offer(release.clone(), "river-v0.1.7-full.9").is_err());
+    ensure!(offer(release.clone(), TAG)?.is_none());
+    ensure!(offer(release.clone(), "river-v0.1.7-full.11")?.is_none());
+    let mut modern = sample()?;
+    let sig = format!("{NAME}.sig");
+    modern.assets.push(asset(&sig, &[0;64])?);
+    let signed = parse(modern)?;
+    ensure!(offer(signed.clone(), "river-v0.1.7-full.9")?.is_some());
+    ensure!(offer(signed, TAG)?.is_none());
+    let mut short = sample()?;
+    short.assets.push(asset(&sig, &[0;63])?);
+    ensure!(parse(short).is_err());
+    let mut duplicate = sample()?;
+    for _ in 0..2 { duplicate.assets.push(asset(&sig, &[0;64])?); }
+    ensure!(parse(duplicate).is_err());
     verify_checksum(&release, sidecar.as_bytes())?;
     ensure!(verify_checksum(&release, &sidecar.as_bytes()[1..]).is_err());
     let mut wrong = release.clone();

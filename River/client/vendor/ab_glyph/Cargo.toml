@@ -1,0 +1,20 @@
+# River Full.5: local desktop-only adaptation of ab_glyph 0.2.33.
+[package]
+name = "ab_glyph"
+version = "0.2.33+river.5"
+publish = false
+authors = ["Alex Butler <alexheretic@gmail.com>"]
+edition = "2024"
+description = "Local River adapter for ab_glyph 0.2.33 and skrifa"
+repository = "https://github.com/alexheretic/ab-glyph"
+keywords = ["text", "ttf", "truetype", "otf", "opentype"]
+license = "Apache-2.0"
+readme = "README.md"
+
+[dependencies]
+ab_glyph_rasterizer = "=0.1.10"
+skrifa = { version = "=0.50.0", default-features = false, features = ["std"] }
+
+[features]
+default = ["std"]
+std = []

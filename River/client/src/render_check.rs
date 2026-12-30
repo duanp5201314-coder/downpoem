@@ -464,7 +464,7 @@ fn verify_damage() -> Result<serde_json::Value> {
         json!({"compared":checked,"pixels":checked*w*h,"partial":partial,"identical":identical,
     "failures_injected":losses,"copied_rows":copied, "recovery_rows":recovered*h, "sparse":sparse,
             "full_recoveries":recovered,"recovered_pixels":recovered*w*h,"scheduling_checked":true,
-            "textures":verify_textures()?, "pair_chains":verify_pair_chains()?,
+            "fonts":crate::design::verify_fonts()?, "textures":verify_textures()?, "pair_chains":verify_pair_chains()?,
             "rows_omitted_from_envelope":omitted,"boundaries":verify_boundaries()?}),
     )
 }

@@ -25,7 +25,7 @@ from gate import Runner, FLAGS, local_directory, plain_file, sha
 from fixtures import original, js, additions, faults
 
 RUNTIME = {
-    "runtime/mihomo.exe": "ab30f18dbe4daa7923ce119287e6493c190a63eb18ca12ecbc00ab2549ae7a89",
+    "runtime/mihomo.exe": "c71bde2f994cdaf7b59d540f129cca6979a17d3c6041152809a7ae0b75bcf478",
     "runtime/resources/ASN.mmdb": "c9d3c3f57a9dc394e754094f5ff8d596857066efd4a5a862afe817bc97b98f66",
     "runtime/resources/Country.mmdb": "83d74f5ddede7aa8a842e4025318f5428e06db969593a9210b92c80b17c09c1d",
     "runtime/resources/geoip.dat": "0c4d0fa776ca4b35daa40b49ab5d8dde48295c488a51643575936a94d6b56d63",
@@ -83,8 +83,18 @@ def verify_tree(src, build):
             rust[path.relative_to(src)] = sha(path)
     assert len(inputs) == len(rust) and {Path(row["file"]): row["sha256"] for row in inputs} == rust
     project = read_json(build / "project.json")
-    assert len(project) == 4 and {row["file"]: row["sha256"] for row in project} == {
-        f: sha(plain_file(src / f)) for f in ("Cargo.toml", "Cargo.lock", "build.rs", "river.manifest")}
+    expected = {Path(f): sha(plain_file(src / f)) for f in
+                ("Cargo.toml", "Cargo.lock", "build.rs", "river.manifest")}
+    for folder, dirs, files in os.walk(local_directory(src / "vendor"), followlinks=False):
+        location = Path(folder)
+        for d in dirs:
+            local_directory(location / d)
+        for f in files:
+            dep = plain_file(location / f)
+            expected[dep.relative_to(src)] = sha(dep)
+    assert Path("vendor/ab_glyph/Cargo.toml") in expected
+    assert len(project) == len(expected)
+    assert {Path(row["file"]): row["sha256"] for row in project} == expected
     package = plain_file(src / "Cargo.toml").read_text("utf-8-sig").split("[package]", 1)[1].split("\n[", 1)[0]
     assert re.search(r'(?m)^version\s*=\s*"0\.1\.7"\s*$', package)
     main = (root / "main.rs").read_text("utf8")

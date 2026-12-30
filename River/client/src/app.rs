@@ -17,6 +17,7 @@ use std::{
 };
 
 const CANCEL_MISSED: &str = "检查已结束，未能取消。请等待启动结果。";
+const LINK_LOST: &str = "已与后台进程失去联系，内核和系统代理的实际状态未知。";
 const MISSING_DETAILS: &str =
     "内核已启动，版本或路由模式尚未读全。前台会再读两次，也可在节点页刷新。";
 
@@ -428,6 +429,8 @@ impl River {
             && self.editor.is_none()
     }
     pub fn change(&mut self, f: impl FnOnce(&mut Library)) -> bool {
+        // The lost owner may no longer hold our exclusive library lock.
+        if self.worker.link_lost() { return false; }
         let mut next = self.lib.clone();
         f(&mut next);
         match next.save(&self.dir) {
@@ -448,6 +451,7 @@ impl River {
         }
     }
     pub(crate) fn sync_tray(&mut self) {
+        if self.worker.link_lost() { return; }
         let can_switch_profile = !self.tun_locked();
         let can_close_all = self.can_close_all();
         let Some(tray) = self.tray.as_mut() else {
@@ -601,6 +605,7 @@ impl River {
             && self.dialog.is_none() && !self.tun_locked()
     }
     pub(crate) fn consume_pending_uri(&mut self) {
+        if self.worker.link_lost() { return; }
         if cfg!(feature = "preview") || self.dir.as_os_str().is_empty() {
             return;
         }
@@ -853,6 +858,7 @@ impl River {
         }
     }
     pub(crate) fn dispatch_tray(&mut self, action: TrayAction) {
+        if self.worker.link_lost() { return; }
         match action {
             TrayAction::Show | TrayAction::ToggleWindow | TrayAction::Exit => {}
             TrayAction::Mode(mode) => self.tray_mode(mode),
@@ -924,6 +930,11 @@ impl River {
         }
     }
     pub fn command(&mut self, cmd: Command) {
+        if self.worker.link_lost() {
+            self.busy = false;
+            self.note(LINK_LOST, true);
+            return;
+        }
         if self.busy {
             return;
         }
@@ -958,6 +969,7 @@ impl River {
         self.start_checked(crate::tunnel::guard::check_meta)
     }
     fn start_checked(&mut self, check_meta: impl FnOnce() -> anyhow::Result<()>) {
+        if self.worker.link_lost() { return; }
         if matches!(self.dialog, Some(Dialog::SelectedFiles(_) | Dialog::ReviewImport(_))) {
             return;
         }
@@ -1339,6 +1351,7 @@ impl River {
         }
     }
     pub(crate) fn handle(&mut self, ev: Event) {
+        if self.worker.link_lost() { return; }
         // A read may finish after a hide/show pair or a round trip through
         // another page. Matching just the current source would accept it.
         if matches!(&ev,Event::Traffic(_,_,e)|Event::Interface(_,_,e)|Event::TrafficError(_,e)
@@ -2085,6 +2098,10 @@ impl River {
     // Closing a window never requests a process exit. End this event loop
     // only when the tray can take over, otherwise minimize to the taskbar.
     pub fn close_requested(&mut self) -> bool {
+        if self.worker.link_lost() {
+            self.park = false;
+            return true;
+        }
         // The worker may finish its preflight while the window is torn down.
         self.activity.discard_snapshot();
         self.dismiss_health();
@@ -2104,13 +2121,25 @@ impl River {
     }
 
     pub fn drain(&mut self) {
-        self.poll_release_checks();
+        if !self.worker.link_lost() { self.poll_release_checks(); }
         let mut updated = false;
         while let Ok(event) = self.worker.rx.try_recv() {
             updated = true;
             self.handle(event);
         }
-        if updated {
+        if self.worker.link_lost() {
+            // Do not synthesize Stopped or alter the system proxy. The previous
+            // generation's events (including late Ready replies) are stale.
+            self.busy = false;
+            self.running = false;
+            self.tun = false;
+            self.start_time = None;
+            self.core_memory = None;
+            self.tun_log_loading = false;
+            self.batch = None;
+            self.tray = None;
+            self.activity.discard_snapshot();
+        } else if updated {
             self.sync_tray();
         }
     }
@@ -2124,6 +2153,7 @@ impl River {
         self.wake.bind(None);
         self.logo = None;
         self.drain();
+        if self.worker.link_lost() { return Ok(self.park); }
         if !self.park || self.tray.is_none() {
             return Ok(false);
         }
@@ -2141,6 +2171,7 @@ impl River {
         self.sync_tray();
         loop {
             self.drain();
+            if self.worker.link_lost() { return Ok(true); }
             let timeout = self.schedule_tick().min(self.updates.wait_ms());
             match self.action() {
                 Some(TrayAction::Exit) => return Ok(false),
@@ -2169,8 +2200,32 @@ impl River {
     }
 
     pub fn draw(&mut self, ctx: &Context) {
-        self.sync_system_theme(ctx);
         self.drain();
+        if self.worker.link_lost() {
+            CentralPanel::default()
+                .frame(Frame::new().fill(self.p.bg).inner_margin(Margin::same(28)))
+                .show(ctx, |ui| {
+                    ui.heading("网络状态未知");
+                    ui.add_space(12.);
+                    ui.colored_label(self.p.error, LINK_LOST);
+                    ui.label("已暂停操作和配置写入。请关闭此窗口后重新打开 River，再确认连接状态。");
+                    if self.editor.is_some() || self.dialog.is_some() || self.pending_prefs.is_some()
+                        || self.port != self.lib.port.to_string() || !self.rule_text.is_empty()
+                        || self.latency_url_draft != self.lib.latency_url
+                        || self.latency_timeout_draft != self.lib.effective_latency_timeout().to_string()
+                        || self.bypass_draft != self.lib.custom_bypass
+                    {
+                        ui.label("窗口中可能有未保存的编辑。关闭后这些更改将丢失，已保存的配置不会被覆盖。");
+                    }
+                    ui.add_space(16.);
+                    if ui.add(button("关闭窗口", self.p, true)).clicked() {
+                        self.park = false;
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                });
+            return;
+        }
+        self.sync_system_theme(ctx);
         if self.request_update_exit(ctx) {
             return;
         }

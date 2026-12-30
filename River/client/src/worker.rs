@@ -395,7 +395,7 @@ pub struct Worker {
 
 // Shorter than the Windows end-session grace period. A busy worker or a
 // delayed service must never extend this wait, join the UI or cause a kill.
-const END_BUDGET_MS: u32 = 1800;
+pub(crate) const END_BUDGET_MS: u32 = 1800;
 
 fn request_end(
     launch: &LaunchCheck,
@@ -413,6 +413,9 @@ fn request_end(
 }
 
 impl Worker {
+    pub(crate) fn link_lost(&self) -> bool {
+        self.link.as_ref().is_some_and(crate::continuity::Link::lost)
+    }
     pub(crate) fn end_notifier(&self) -> Option<Box<dyn FnOnce()>> {
         use std::os::windows::io::{AsHandle, AsRawHandle};
         if let Some(link) = &self.link { return Some(link.end_notifier()); }
@@ -448,6 +451,11 @@ impl Worker {
         )
     }
     pub fn new(dir: PathBuf, ctx: Wake) -> Self {
+        Self::monitored(dir, ctx, ())
+    }
+    // Keep an owner-provided guard on the thread so an unexpected exit,
+    // including unwind, cannot leave the owner serving stale snapshots.
+    pub(crate) fn monitored(dir: PathBuf, ctx: Wake, guard: impl Send + 'static) -> Self {
         let (tx, commands) = mpsc::channel();
         let (ev, rx) = mpsc::channel();
         let events = ev.clone();
@@ -455,7 +463,10 @@ impl Worker {
         let event = notify.clone();
         let launch = Arc::<LaunchCheck>::default();
         let check = launch.clone();
-        let task = thread::spawn(move || run(dir, commands, ev, ctx, event, check));
+        let task = thread::spawn(move || {
+            let _guard = guard;
+            run(dir, commands, ev, ctx, event, check)
+        });
         Self {
             tx,
             launch,

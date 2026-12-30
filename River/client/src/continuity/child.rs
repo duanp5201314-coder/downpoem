@@ -1,6 +1,6 @@
 use super::*;
-use std::sync::atomic::{AtomicBool, Ordering};
-use crate::tunnel::guard::LaunchCheck;
+use std::sync::atomic::{AtomicU8, Ordering};
+use crate::{signal::Signal, tunnel::guard::LaunchCheck};
 
 // The desktop never opens a broker endpoint by name. In particular, a bare
 // --river-desktop-v1 cannot bypass the single-instance check or recover a proxy.
@@ -74,11 +74,47 @@ pub(super) fn hello(expected:&Path) -> Result<Boot> {
     Ok(boot)
 }
 
-enum Out { Action(Command), Control(u8,Vec<u8>) }
-fn writer(queue:Receiver<Out>, local:Sender<Event>, wake:Wake) -> Result<()> {
+enum Out { Action(Command), Control(u8,Vec<u8>), Abandon }
+
+// Lifecycle is local to one desktop. Do not put a new Event on the wire:
+// a Full.4 owner may remain active after a seamless desktop update.
+const OPEN:u8=0;
+const LOST:u8=1;
+const EXITING:u8=2;
+const EXITED:u8=3;
+const RETIRED:u8=4;
+const FAILED_REPLY:u8=0;
+struct Transport {
+    phase:AtomicU8,
+    finished:Option<Signal>,
+}
+impl Transport {
+    fn open(&self)->bool { self.phase.load(Ordering::Acquire)==OPEN }
+    fn transition(&self,to:u8)->bool {
+        self.phase.compare_exchange(OPEN,to,Ordering::AcqRel,Ordering::Acquire).is_ok()
+    }
+    fn notify(&self) {
+        if let Some(s)=&self.finished { s.set(); }
+    }
+    fn fail(&self,events:&Sender<Event>,wake:&Wake,reply:&Sender<u8>,tx:&Sender<Out>) {
+        // Interrupted pipes can fail simultaneously. Only one thread
+        // invalidates the generation, clears requests and wakes the UI.
+        if self.transition(LOST) {
+            let _=tx.send(Out::Abandon);
+            let _=reply.send(FAILED_REPLY);
+            let _=events.send(Event::Done);
+            wake.request_repaint();
+        }
+        // Full.4 closes its pipe instead of sending an EXIT receipt.
+        // EOF releases the wait but never counts as a positive receipt.
+        self.notify();
+    }
+}
+fn writer(queue:Receiver<Out>, local:&Sender<Event>, wake:&Wake, transport:&Transport) -> Result<()> {
     let mut cancel:Option<Box<dyn Fn() -> bool+Send>>=None;
     let mut out=io::stdout().lock();
     loop {
+        if !transport.open() {cancel=None;}
         let msg=if let Some(check)=&cancel {
             if check() {
                 send(&mut out,ABORT_INSPECT,&[])?;
@@ -90,7 +126,10 @@ fn writer(queue:Receiver<Out>, local:Sender<Event>, wake:Wake) -> Result<()> {
                 Err(_)=>break,
             }
         } else if let Ok(m)=queue.recv() { m } else { break };
+        if transport.phase.load(Ordering::Acquire)==LOST {break;}
         match msg {
+            Out::Abandon=>break,
+            Out::Action(_) if !transport.open()=>continue,
             Out::Action(cmd)=>{
                 if let Some(check)=worker_wire::cancelled(&cmd) {
                     if check() {
@@ -111,18 +150,26 @@ fn writer(queue:Receiver<Out>, local:Sender<Event>, wake:Wake) -> Result<()> {
             }
             Out::Control(k,data)=>{
                 send(&mut out,k,&data)?;
-                if matches!(k,EXIT|RELEASE|REPLACED) { break; }
+                // RELEASE can be refused if the owner has learned about an
+                // active session since the desktop staged its cold update.
+                if matches!(k,EXIT|REPLACED) { break; }
             }
         }
     }
     Ok(())
 }
 
-fn reader(events:Sender<Event>,wake:Wake,launch:Arc<LaunchCheck>,reply:Sender<u8>) -> Result<()> {
+fn reader(events:&Sender<Event>,wake:&Wake,launch:Arc<LaunchCheck>,reply:&Sender<u8>,transport:&Transport) -> Result<()> {
     let mut input=io::stdin().lock();
     loop {
         let (k,buf)=recv(&mut input)?;
+        if transport.phase.load(Ordering::Acquire)==LOST {break;}
         match k {
+            EXIT if buf==EXIT_RECEIPT=>{
+                ensure!(transport.phase.compare_exchange(EXITING,EXITED,Ordering::AcqRel,Ordering::Acquire).is_ok());
+                transport.notify();
+                break;
+            }
             EVENT=>{
                 match worker_wire::decode_event(&buf) {
                     Ok(ev)=>events.send(ev).map_err(|_|anyhow::anyhow!("GUI 已关闭"))?,
@@ -148,8 +195,10 @@ fn reader(events:Sender<Event>,wake:Wake,launch:Arc<LaunchCheck>,reply:Sender<u8
 pub(crate) struct Link {
     tx:Sender<Out>,
     reply:Receiver<u8>,
+    #[cfg(not(feature="preview"))]
+    report_frame:std::cell::Cell<bool>,
     writer:Option<thread::JoinHandle<()>>,
-    done:Arc<AtomicBool>,
+    transport:Arc<Transport>,
 }
 
 impl Link {
@@ -158,52 +207,114 @@ impl Link {
         let (mut worker,_)=Worker::disconnected();
         let (tx,rx)=mpsc::channel();
         let (reply,ack)=mpsc::channel();
-        let done=Arc::new(AtomicBool::new(false));
-        let (ev,w,l,closed)=(worker.events.clone(),wake.clone(),worker.launch.clone(),done.clone());
+        let transport=Arc::new(Transport{
+            phase:AtomicU8::new(OPEN),finished:Signal::new(true).ok(),
+        });
+        let (ev,w,l)=(worker.events.clone(),wake.clone(),worker.launch.clone());
+        let (state,r,t)=(transport.clone(),reply.clone(),tx.clone());
         thread::spawn(move||{
-            if reader(ev.clone(),w.clone(),l,reply).is_err() && !closed.load(Ordering::Acquire) {
-                let _=ev.send(Event::Error("与网络进程的连接已断开，请退出后重新打开 River。".to_string()));
-                let _=ev.send(Event::Done);
-                w.request_repaint();
+            if reader(&ev,&w,l,&r,&state).is_err() {
+                state.fail(&ev,&w,&r,&t);
             }
         });
         let ev=worker.events.clone();
-        let writer=thread::spawn(move||{let _=writer(rx,ev,wake);});
-        worker.link=Some(Self{tx,reply:ack,writer:Some(writer),done});
+        let (state,t)=(transport.clone(),tx.clone());
+        let writer=thread::spawn(move||{
+            if writer(rx,&ev,&wake,&state).is_err() {
+                state.fail(&ev,&wake,&reply,&t);
+            }
+        });
+        worker.link=Some(Self{tx,reply:ack,writer:Some(writer),transport,
+            report_frame:std::cell::Cell::new(crate::release_update::wants_frame())});
         worker
     }
-    pub(crate) fn send(&self,cmd:Command)->bool {
-        !self.done.load(Ordering::Acquire) && self.tx.send(Out::Action(cmd)).is_ok()
+    #[cfg(not(feature="preview"))]
+    pub(crate) fn first_frame(&self) {
+        if self.report_frame.replace(false) && self.transport.open() {
+            let _=self.tx.send(Out::Control(PAINTED,vec![]));
+        }
     }
-    pub(crate) fn cancel_launch(&self) { let _=self.tx.send(Out::Control(CANCEL,vec![])); }
+    pub(crate) fn lost(&self)->bool {
+        self.transport.phase.load(Ordering::Acquire)==LOST
+    }
+    pub(crate) fn send(&self,cmd:Command)->bool {
+        self.transport.open() && self.tx.send(Out::Action(cmd)).is_ok() && self.transport.open()
+    }
+    pub(crate) fn cancel_launch(&self) {
+        if self.transport.open() {let _=self.tx.send(Out::Control(CANCEL,vec![]));}
+    }
     pub(crate) fn end_notifier(&self)->Box<dyn FnOnce()> {
-        let (done,tx)=(self.done.clone(),self.tx.clone());
+        let (state,tx)=(self.transport.clone(),self.tx.clone());
         Box::new(move||{
-            if !done.swap(true,Ordering::AcqRel) {let _=tx.send(Out::Control(EXIT,vec![]));}
+            if state.transition(EXITING) && tx.send(Out::Control(EXIT,EXIT_RECEIPT.to_vec())).is_ok() {
+                if let Some(s)=&state.finished {
+                    let _=crate::signal::wait(&[s.raw()],crate::worker::END_BUDGET_MS);
+                }
+            }
         })
     }
-    pub(crate) fn handover(&self, manifest:&str)->bool {
-        if self.tx.send(Out::Control(UPGRADE,manifest.as_bytes().to_vec())).is_err(){return false;}
-        // Only the owner applies the startup timeout. Never roll back a
-        // committed handover on a competing desktop-side timer.
-        if self.reply.recv()!=Ok(ACCEPT) {return false;}
-        self.done.store(true,Ordering::Release);
+    #[cfg(not(feature="preview"))]
+    pub(super) fn cleanup_confirmed(&self)->bool {
+        self.transport.phase.load(Ordering::Acquire)==EXITED
+    }
+    // Once a request was sent, missing acknowledgement is not a veto.
+    // Preserve the journal and fence the stale desktop instead of racing
+    // the owner with a rollback while a candidate might be admitted.
+    pub(super) fn answer(&self,expected:u8,limit:Duration)->Result<bool,String> {
+        match self.reply.recv_timeout(limit) {
+            Ok(REFUSE)=>Ok(false),
+            Ok(kind) if kind==expected=>Ok(true),
+            _=>{
+                self.transport.transition(LOST);
+                let _=self.tx.send(Out::Abandon);
+                Err("未确认网络进程的切换结果，已保留更新记录和备份。请关闭此窗口，勿强行结束后台进程。".into())
+            }
+        }
+    }
+    pub(crate) fn handover(&self, manifest:&str)->Result<bool,String> {
+        if !self.transport.open() || self.tx.send(Out::Control(UPGRADE,manifest.as_bytes().to_vec())).is_err(){return Ok(false);}
+        if !self.answer(ACCEPT,Duration::from_secs(45))? {return Ok(false);}
+        self.transport.transition(RETIRED);
         let _=self.tx.send(Out::Control(REPLACED,vec![]));
-        true
+        Ok(true)
     }
-    pub(crate) fn retire(&self)->bool {
-        self.done.store(true,Ordering::Release);
-        self.tx.send(Out::Control(RELEASE,vec![])).is_ok() && self.reply.recv()==Ok(RELEASE)
+    pub(crate) fn retire(&self)->Result<bool,String> {
+        if !self.transport.open() || self.tx.send(Out::Control(RELEASE,vec![])).is_err()
+            || !self.answer(RELEASE,Duration::from_secs(45))? {return Ok(false);}
+        self.transport.transition(RETIRED);
+        let _=self.tx.send(Out::Abandon);
+        Ok(true)
     }
+}
+#[cfg(not(feature="preview"))]
+pub(super) fn check_reply_timeout()->Result<()> {
+    for expected in [ACCEPT,RELEASE] {
+        let (tx,out)=mpsc::channel();
+        let (_silent,reply)=mpsc::channel();
+        let transport=Arc::new(Transport{phase:AtomicU8::new(OPEN),finished:None});
+        let link=Link{tx,reply,transport,writer:None,report_frame:std::cell::Cell::new(true)};
+        link.first_frame();
+        link.first_frame();
+        ensure!(matches!(out.try_recv(),Ok(Out::Control(PAINTED,_))) && out.try_recv().is_err());
+        ensure!(link.answer(expected,Duration::from_millis(10)).is_err());
+        ensure!(link.lost() && matches!(out.try_recv(),Ok(Out::Abandon)));
+        drop(link);
+        ensure!(out.try_recv().is_err());
+    }
+    Ok(())
 }
 impl Drop for Link {
     fn drop(&mut self) {
         // Drop/panic or a native window error is a lost desktop, never a
         // request to stop networking. Only a normal user exit sends EXIT.
-        if !self.done.swap(true,Ordering::AcqRel) {
+        if self.transport.transition(RETIRED) {
             let _=self.tx.send(Out::Control(REPLACED,vec![]));
         }
-        if let Some(t)=self.writer.take(){let _=t.join();}
+        if let Some(t)=self.writer.take() {
+            // Do not turn a bounded end-session wait into an unbounded
+            // pipe join. Process exit closes these private handles.
+            if t.is_finished() { let _=t.join(); }
+        }
     }
 }
 
@@ -218,7 +329,9 @@ pub(crate) fn run()->Result<(),String> {
     let dir=profiles::data_dir().map_err(|e|e.to_string())?;
     let lib=profiles::Library::open_desktop(&dir).map_err(|e|e.to_string())?;
     let mut events=native::event_loop()?;
-    let mut reserved = if boot.resume {Some(native::prepare_desktop(&events)?)} else {None};
+    let mut reserved = if boot.resume || boot.after_update {
+        Some(native::prepare_desktop(&events)?)
+    } else {None};
     // No worker, tray, proxy or configuration changes before admission.
     send(&mut io::stdout().lock(),READY,&PROTOCOL.to_le_bytes()).map_err(|_|invalid)?;
     let (mut kind,mut data)=recv(&mut io::stdin().lock()).map_err(|_|invalid)?;
@@ -252,7 +365,10 @@ pub(crate) fn run()->Result<(),String> {
             if app.running {
                 let live=plan.install_live().and_then(|plan|{
                     let checked=plan.check_live().is_ok();
-                    if checked && app.worker.link.as_ref().is_some_and(|l|l.handover(plan.expected_manifest())) {
+                    if checked && app.worker.link.as_ref().map_or(Ok(false),|l|l.handover(plan.expected_manifest()))? {
+                        // The owner re-checks any pending journal after this
+                        // desktop exits and warns the candidate on failure.
+                        let _=plan.commit();
                         return Ok(());
                     }
                     plan.rollback()?;
@@ -266,14 +382,31 @@ pub(crate) fn run()->Result<(),String> {
             let installed=match plan.install() {
                 Ok(p)=>p,Err(e)=>{app.update_failed(e);continue;}
             };
-            if !app.worker.link.as_ref().is_some_and(Link::retire) {
+            let retired=match app.worker.link.as_ref().map_or(Ok(false),Link::retire) {
+                Ok(retired)=>retired,
+                Err(message)=>{app.update_failed(message);continue;}
+            };
+            if !retired {
                 installed.rollback()?;
-                return Err("网络进程未确认退出，已取消重启。".into());
+                app.update_failed("网络进程未确认退出，已取消重启。".into());
+                continue;
             }
             drop(app);
             drop(events);
             drop(owner);
-            return installed.restart();
+            let result=installed.restart();
+            if let Err(message)=&result {
+                if !owner::shutting_down() {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+                    let text:Vec<u16>=message.encode_utf16().chain([0]).collect();
+                    // SAFETY: the terminated UTF-16 buffer lives through this call.
+                    unsafe {
+                        MessageBoxW(std::ptr::null_mut(),text.as_ptr(),
+                            windows_sys::w!("River · 更新未完成"),MB_OK|MB_ICONWARNING);
+                    }
+                }
+            }
+            return result;
         }
         if app.updates.was_interrupted() {
             app.update_failed("状态发生变化，未切换版本。请稍后重试。".into());

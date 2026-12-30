@@ -71,6 +71,12 @@ pub(super) fn check()->Result<()> {
     let boot=Boot::initial(&file,false,false,false).next();
     let limit=Duration::from_secs(4);
     run_session(&path,&file).context("owner session")?;
+    unresponsive_owner(&path,&file).context("exit timeout")?;
+    ended_worker(&path,&file).context("worker exit")?;
+    child::check_reply_timeout()?;
+    for write_break in [false,true] {
+        lost_session(&path,&file,write_break).context("disconnected desktop")?;
+    }
     for tun in [false,true] {
         let (worker,commands)=Worker::disconnected();
         let mut state=owner::Snapshot::default();
@@ -117,6 +123,16 @@ fn linked_desktop(boot:Boot)->Result<()> {
     let (k,buf)=recv(&mut io::stdin().lock())?;
     ensure!(k==BEGIN);
     let state:owner::Snapshot=serde_json::from_slice(&buf)?;
+    if boot.silent && boot.after_update {
+        let client=Link::connect(Wake::for_host(||{}));
+        let link=client.link.as_ref().context("link")?;
+        let before=Instant::now();
+        link.end_notifier()();
+        ensure!(before.elapsed().as_millis()>=u128::from(crate::worker::END_BUDGET_MS-50));
+        ensure!(!link.cleanup_confirmed());
+        return Ok(());
+    }
+    if boot.silent {return lost_desktop(boot.uri);}
     let (mut view,_)=crate::app::River::offline_display(&egui::Context::default());
     state.attach(&mut view);
     ensure!(view.running && view.tun && view.proxy==ProxyState::On);
@@ -129,17 +145,22 @@ fn linked_desktop(boot:Boot)->Result<()> {
     };
     if !boot.resume {
         query(1)?;
-        ensure!(!link.handover("reject"));
+        ensure!(!link.retire().map_err(anyhow::Error::msg)?); // active session vetoes a cold restart
+        ensure!(!link.handover("reject").map_err(anyhow::Error::msg)?);
         query(2)?;
-        ensure!(link.handover("admit"));
+        ensure!(link.handover("admit").map_err(anyhow::Error::msg)?);
     } else {
         query(3)?;
         link.end_notifier()();
+        ensure!(link.cleanup_confirmed());
+        link.end_notifier()(); // dismissal and native shutdown may race
     }
     Ok(())
 }
 
 fn run_session(path:&Path,lock:&File)->Result<()> {
+    use std::os::windows::io::AsHandle;
+    use windows_sys::Win32::System::Threading::GetExitCodeProcess;
     let boot=Boot::initial(lock,false,false,false);
     let open=|mode:&str,boot:&Boot| owner::Desktop::open(path,mode,boot,Duration::from_secs(4));
     let desktop=open(LINK,&boot)?;
@@ -163,16 +184,99 @@ fn run_session(path:&Path,lock:&File)->Result<()> {
         ensure!(commands.try_recv().is_err());
         Ok(())
     });
-    let session=owner::Session{desktop,hash:String::new(),worker,wake,tx,rx,state};
+    let session=owner::Session{desktop,hash:String::new(),worker,wake,tx,rx,state,confirm_restart:false};
     let mut attempts=0;
+    let mut final_peer=None;
+    let mut settled=false;
     let finish=owner::supervise(session,|body,state|{
         attempts+=1;
         let mode=match body { b"reject"=>REJECT,b"admit"=>LINK,_=>anyhow::bail!("unexpected request") };
         let mut next=open(mode,&boot.next())?;
         next.arm(state)?;
+        final_peer=Some(next.child.as_handle().try_clone_to_owned()?);
         Ok((next,String::new()))
-    },|_,_,_|anyhow::bail!("unexpected recovery"))?;
+    },|_,_,_|anyhow::bail!("unexpected recovery"),|_|{ settled=true; Ok(()) })?;
+    ensure!(settled);
     ensure!(finish.is_none() && attempts==2);
     core.join().map_err(|_|anyhow::anyhow!("synthetic core"))??;
+    // Also check the desktop's own assertions about receipt of cleanup.
+    let peer=final_peer.context("missing replacement desktop")?;
+    ensure!(crate::signal::wait(&[peer.as_raw_handle()],4000)?.is_some());
+    let mut code=0;
+    // SAFETY: peer owns the process handle until both checks finish.
+    ensure!(unsafe{GetExitCodeProcess(peer.as_raw_handle(),&mut code)}!=0 && code==0);
+    Ok(())
+}
+
+fn ended_worker(path:&Path,lock:&File)->Result<()> {
+    use std::os::windows::io::AsHandle;
+    use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+    let boot=Boot::initial(lock,false,true,false);
+    let desktop=owner::Desktop::open(path,LINK,&boot,Duration::from_secs(4))?;
+    let peer=desktop.child.as_handle().try_clone_to_owned()?;
+    let (worker,_commands)=Worker::disconnected();
+    let (tx,rx)=mpsc::channel();
+    let wake=Wake::for_host(||{});
+    drop(owner::WorkerGuard(tx.clone()));
+    let session=owner::Session{desktop,hash:String::new(),worker,wake,tx,rx,
+        state:owner::Snapshot::default(),confirm_restart:false};
+    ensure!(owner::supervise(session,|_,_|anyhow::bail!("unexpected upgrade"),
+        |_,_,_|anyhow::bail!("unexpected reopen"),|_|anyhow::bail!("unexpected commit"))?.is_none());
+    ensure!(crate::signal::wait(&[peer.as_raw_handle()],5000)?.is_some());
+    let mut code=0;
+    // SAFETY: the duplicate process handle is held through this check.
+    ensure!(unsafe{GetExitCodeProcess(peer.as_raw_handle(),&mut code)}!=0 && code==0);
+    Ok(())
+}
+
+fn unresponsive_owner(path:&Path,lock:&File)->Result<()> {
+    let boot=Boot::initial(lock,true,true,false);
+    let mut peer=owner::Desktop::open(path,LINK,&boot,Duration::from_secs(4))?;
+    peer.begin(&mut owner::Snapshot::default())?;
+    // Hold both ends open without answering. The child must still be able
+    // to exit, including if its reader remains blocked on the inherited pipe.
+    ensure!(crate::signal::wait(&[peer.child.as_raw_handle()],5000)?.is_some());
+    ensure!(peer.child.wait()?.success());
+    let (k,body)=recv(peer.out())?;
+    ensure!(k==EXIT && body==EXIT_RECEIPT && peer.out().read(&mut [0u8;1])?==0);
+    Ok(())
+}
+
+// In LINK mode only, silent selects the loss check and uri selects the
+// broken half of the anonymous pipe. Neither flag invokes startup handling.
+fn lost_session(path:&Path,lock:&File,write_break:bool)->Result<()> {
+    let boot=Boot::initial(lock,false,true,write_break);
+    let mut peer=owner::Desktop::open(path,LINK,&boot,Duration::from_secs(4))?;
+    if write_break {drop(peer.output.take());}
+    peer.begin(&mut owner::Snapshot::default())?;
+    if !write_break {drop(peer.input);}
+    ensure!(crate::signal::wait(&[peer.child.as_raw_handle()],5000)?.is_some());
+    ensure!(peer.child.wait()?.success());
+    if let Some(mut out)=peer.output {
+        // A failed reader must never turn Drop into EXIT, Stop or any other command.
+        ensure!(out.read(&mut [0u8;1])?==0);
+    }
+    Ok(())
+}
+
+fn lost_desktop(write_break:bool)->Result<()> {
+    let (mut view,_)=crate::app::River::offline_display(&egui::Context::default());
+    view.worker=Link::connect(Wake::for_host(||{}));
+    view.running=true;
+    view.tun=true;
+    view.proxy=ProxyState::On;
+    view.busy=true;
+    if write_break {let _=view.worker.send(Command::Refresh);}
+    ensure!(matches!(view.worker.rx.recv_timeout(Duration::from_secs(3))?,Event::Done));
+    view.drain();
+    ensure!(view.worker.link_lost() && !view.busy && !view.running && !view.tun);
+    view.handle(Event::Ready("stale".into(),"rule".into(),true));
+    view.command(Command::Refresh);
+    ensure!(!view.busy && !view.running && view.proxy==ProxyState::On);
+    ensure!(view.schedule_tick()==u32::MAX && !view.worker.send(Command::Stop));
+    let link=view.worker.link.as_ref().context("missing disconnected link")?;
+    ensure!(!link.handover("reject").map_err(anyhow::Error::msg)? && !link.retire().map_err(anyhow::Error::msg)?);
+    link.end_notifier()();
+    ensure!(!link.cleanup_confirmed() && view.worker.rx.try_recv().is_err());
     Ok(())
 }

@@ -28,6 +28,9 @@ const UPGRADE: u8 = 6;
 const ACCEPT: u8 = 7;
 const REFUSE: u8 = 8;
 const EXIT: u8 = 9;
+// Optional EXIT payload. A v1 owner from Full.4 ignores the payload and
+// closes the pipe as before. Never require an acknowledgement from that owner.
+const EXIT_RECEIPT: &[u8] = b"cleanup";
 const CANCEL: u8 = 10;
 const PROGRESS: u8 = 11;
 const ABORT_INSPECT: u8 = 12;
@@ -35,6 +38,7 @@ const RELEASE: u8 = 13;
 const REPLACED: u8 = 14;
 const PREPARE:u8=15;
 const ARMED:u8=16;
+const PAINTED:u8=17;
 type Frame = (u8, Vec<u8>);
 
 fn send(w: &mut impl Write, tag: u8, data: &[u8]) -> Result<()> {

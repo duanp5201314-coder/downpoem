@@ -4,7 +4,7 @@
 use super::{feed, package};
 use crate::{core_pin::sha256, local_file::{Input, Location}, user_data};
 use anyhow::{ensure, Context, Result};
-use std::{fs, io, os::windows::ffi::OsStrExt, path::{Path, PathBuf}, process::Command};
+use std::{fs, io, os::windows::ffi::OsStrExt, path::{Path, PathBuf}};
 use windows_sys::Win32::Storage::FileSystem::MoveFileW;
 
 const INVALID: &str = "当前目录不是完整的 River 发行包或文件已改动。请下载完整包到新目录。";
@@ -68,7 +68,10 @@ pub(crate) struct Plan {
     new: PathBuf,
     original: String,
     expected: String,
+    // The whole delta, not the completed prefix. Recovery always obtains
+    // progress from verified bytes on disk, including half-finished swaps.
     moved: Vec<Change>,
+    journal: Option<recovery::Record>,
     _pins: Vec<Location>,
 }
 
@@ -95,7 +98,7 @@ pub(super) fn prepare(release: &feed::Release, progress: impl Fn(u64)) -> Result
     })?;
     let _work = pin(&work).map_err(|_| INVALID)?;
     let zip = work.join(&release.name);
-    feed::download(release, &zip, progress).map_err(|_| "下载或 SHA-256 校验失败，未切换版本。请检查网络和可用空间。")?;
+    feed::download(release, &zip, progress).map_err(|_| "下载、SHA-256 或发布签名校验失败，未切换版本。请检查网络、可用空间及官方发布信息。")?;
     let new = work.join("new");
     let folder = release.name.strip_suffix(".zip").ok_or(INVALID)?;
     let expected = package::extract(&zip, &release.digest, folder, &new)
@@ -135,7 +138,7 @@ impl Plan {
         }
         Ok(Self {
             root: root.to_owned(), new, old, displaced, original, expected,
-            moved: Vec::new(), _pins: pins,
+            moved: Vec::new(), journal: None, _pins: pins,
         })
     }
 
@@ -145,42 +148,28 @@ impl Plan {
         Ok(hashes)
     }
 
-    // An independent, complete copy must verify before the first rename.
-    // The live executable may be mapped into a process; its original file
-    // stays in displaced during handover. Never use hard links for backups.
+    // Copies have independent file identities. The backup remains complete
+    // even after rollback. The image's second copy supplies atomic rollback.
     fn backup(&self) -> Result<()> {
         for name in package::FILES {
-            let input = Input::open(&self.root.join(name))?;
-            let size = input.size()?;
-            ensure!(size <= 160 * 1024 * 1024);
-            let mut output = user_data::create_exclusive(&self.old.join(name), false)?;
-            ensure!(io::copy(&mut input.file(), &mut output)? == size);
-            output.sync_all()?;
+            self.copy_original(name, &self.old)?;
         }
         Self::checked(&self.old, &self.original)?;
         Ok(())
     }
 
-    // Only undo our own successful exchanges. A foreign file appearing at
-    // any of the three paths must not be overwritten, including on rollback.
+    fn copy_original(&self, name: &str, folder: &Path) -> Result<()> {
+        let input = Input::open(&self.root.join(name))?;
+        let size = input.size()?;
+        ensure!(size <= 160 * 1024 * 1024);
+        let mut output = user_data::create_exclusive(&folder.join(name), false)?;
+        ensure!(io::copy(&mut input.file(), &mut output)? == size);
+        output.sync_all()?;
+        Ok(())
+    }
+
     fn restore(&self) -> bool {
-        let mut ok = true;
-        for change in self.moved.iter().rev() {
-            let live = self.root.join(change.name);
-            let staged = self.new.join(change.name);
-            let original = self.displaced.join(change.name);
-            if !matches_file(&original, &change.before)
-                || !matches_file(&live, &change.after)
-                || move_new(&live, &staged).is_err() {
-                ok = false;
-                continue;
-            }
-            if move_new(&original, &live).is_err() {
-                let _ = move_new(&staged, &live);
-                ok = false;
-            }
-        }
-        ok && Self::checked(&self.root, &self.original).is_ok()
+        recovery::rollback(self).is_ok()
     }
 
     pub(crate) fn install(self) -> Result<Self, String> {
@@ -191,33 +180,54 @@ impl Plan {
         self.exchange(true)
     }
 
-    fn exchange(mut self, live_update: bool) -> Result<Self, String> {
+    fn begin(&mut self, live_update: bool) -> Result<(), String> {
         let before = Self::checked(&self.root, &self.original).map_err(|_| INVALID.to_owned())?;
         let after = Self::checked(&self.new, &self.expected).map_err(|_| FAILED.to_owned())?;
-        let changes = changes(before, after, live_update)?;
+        self.moved = changes(before.clone(), after.clone(), live_update)?;
         self.backup().map_err(|_| FAILED.to_owned())?;
-        for change in changes {
-            let name = change.name;
-            let live = self.root.join(name);
-            let staged = self.new.join(name);
-            let displaced = self.displaced.join(name);
-            if !matches_file(&live, &change.before)
-                || !matches_file(&staged, &change.after)
-                || move_new(&live, &displaced).is_err() {
+        if let Some(image) = self.moved.iter().find(|entry| entry.name == "River.exe") {
+            self.copy_original(image.name, &self.displaced).map_err(|_| FAILED.to_owned())?;
+            if !matches_file(&self.displaced.join(image.name), &image.before) {
+                return Err(FAILED.into());
+            }
+        }
+        let record = recovery::Record::new(self, before, after, live_update)
+            .map_err(|_| FAILED.to_owned())?;
+        record.publish(&self.root).map_err(|_| RECOVER.to_owned())?;
+        self.journal = Some(record);
+        Ok(())
+    }
+
+    fn swap_one(&self, change: &Change) -> Result<()> {
+        let live = self.root.join(change.name);
+        let staged = self.new.join(change.name);
+        let displaced = self.displaced.join(change.name);
+        if change.name == "River.exe" {
+            ensure!(matches_file(&displaced, &change.before));
+            return recovery::replace_image(&staged, &live, &change.after, &change.before);
+        }
+        ensure!(matches_file(&live, &change.before) && matches_file(&staged, &change.after));
+        move_new(&live, &displaced)?;
+        move_new(&staged, &live)
+    }
+
+    fn exchange(mut self, live_update: bool) -> Result<Self, String> {
+        self.begin(live_update)?;
+        for change in &self.moved {
+            if self.swap_one(change).is_err() {
                 return Err(if self.restore() { FAILED } else { RECOVER }.into());
             }
-            if move_new(&staged, &live).is_err() {
-                let put_back = move_new(&displaced, &live).is_ok();
-                return Err(if self.restore() && put_back { FAILED } else { RECOVER }.into());
-            }
-            self.moved.push(change);
         }
-        if self.check_live().is_err()
-            || Self::checked(&self.old, &self.original).is_err()
-        {
+        if self.check_live().is_err() || Self::checked(&self.old, &self.original).is_err() {
             return Err(if self.restore() { FAILED } else { RECOVER }.into());
         }
         Ok(self)
+    }
+
+    pub(crate) fn commit(&self) -> Result<(), String> {
+        self.check_live()?;
+        self.journal.as_ref().ok_or_else(|| RECOVER.to_string())?
+            .finish(&self.root, true).map_err(|_| RECOVER.to_owned())
     }
 
     pub(crate) fn rollback(self) -> Result<(), String> {
@@ -234,21 +244,34 @@ impl Plan {
 
     pub(crate) fn restart(self) -> Result<(), String> {
         let path = self.root.join("River.exe");
-        let launched = (|| -> Result<()> {
+        let launched = (|| -> Result<bool> {
             let _image = Input::open(&path)?;
             Self::checked(&self.root, &self.expected)?;
-            Command::new(&path).current_dir(&self.root).arg("--after-update")
-                .spawn().context("无法启动更新后的程序")?;
-            Ok(())
+            super::restart_confirmed(&path)
         })();
-        if launched.is_ok() {
-            Ok(())
-        } else if self.restore() {
-            Err("新版无法启动，已还原旧版。请重新双击 River.exe。".into())
-        } else {
-            Err(RECOVER.into())
+        match launched {
+            Ok(true) => self.commit(),
+            Ok(false) => Err("未收到新版就绪确认。为避免改写仍在使用的文件，已保留更新记录和旧版备份。请确认进程状态。".into()),
+            Err(_) if self.restore() => Err("新版未能就绪，已还原旧版。请重新双击 River.exe。".into()),
+            Err(_) => Err(RECOVER.into()),
         }
     }
+}
+
+#[path = "recovery.rs"]
+mod recovery;
+
+pub(crate) fn recover_startup(exe: &Path, after_update: bool) -> Result<()> {
+    let caller = if after_update {
+        recovery::Caller::AfterUpdate
+    } else {
+        recovery::Caller::Startup
+    };
+    recovery::recover(exe, caller).context(RECOVER)
+}
+
+pub(crate) fn recover_owner(exe: &Path, expected_exe_sha: &str) -> Result<()> {
+    recovery::recover(exe, recovery::Caller::Owner(expected_exe_sha)).context(RECOVER)
 }
 
 #[path = "install_tests.rs"]

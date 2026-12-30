@@ -2,7 +2,8 @@ use egui::*;
 use memmap2::Mmap;
 use std::{
     ffi::OsString,
-    fs::{self, File},
+    fs::File,
+    io::Read,
     os::windows::{ffi::OsStringExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
     sync::OnceLock,
@@ -72,11 +73,15 @@ enum SystemFont {
 
 impl SystemFont {
     fn load(path: &Path) -> Option<Self> {
+        const LIMIT: u64 = 64 * 1024 * 1024;
         if let Ok(file) = File::options()
             .read(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
             .open(path)
         {
+            if !(1..=LIMIT).contains(&file.metadata().ok()?.len()) {
+                return None;
+            }
             // SAFETY: Only built-in fonts under the real Windows directory.
             // The retained read handle denies concurrent writes to this file
             // while allowing Windows to replace it with another file by name.
@@ -84,7 +89,9 @@ impl SystemFont {
                 return Some(Self::Mapped { data, _guard: file });
             }
         }
-        fs::read(path).ok().map(Self::Copied)
+        let mut bytes = Vec::new();
+        File::open(path).ok()?.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+        (1..=LIMIT).contains(&(bytes.len() as u64)).then_some(Self::Copied(bytes))
     }
 
     fn bytes(&self) -> &[u8] {
@@ -140,6 +147,50 @@ pub fn fonts(ctx: &Context) {
         );
     }
     ctx.set_fonts(f);
+}
+
+#[cfg(not(feature = "preview"))]
+pub(crate) fn verify_fonts() -> anyhow::Result<serde_json::Value> {
+    use ab_glyph::{Font, FontRef};
+    use anyhow::ensure;
+    // Two painters can agree on a blank glyph. Exercise the actual outlines
+    // separately, including TTC selection and invalid input rejection.
+    let draws = |font: &FontRef<'_>, c: char| {
+        let id = font.glyph_id(c);
+        if id.0 == 0 || !(font.h_advance_unscaled(id) > 0.0) { return false; }
+        let Some(outline) = font.outline_glyph(id.with_scale(32.0)) else { return false };
+        let mut pixels = 0;
+        outline.draw(|_, _, alpha| { if alpha > 0.1 { pixels += 1; } });
+        pixels >= 8
+    };
+    let embedded = FontDefinitions::default();
+    let mut latin = false;
+    for data in embedded.font_data.values() {
+        let font = FontRef::try_from_slice(&data.font)
+            .map_err(|_| anyhow::anyhow!("embedded font"))?;
+        latin |= draws(&font, 'R') && draws(&font, '5');
+        ensure!(FontRef::try_from_slice(&data.font[..8]).is_err());
+    }
+    ensure!(latin && FontRef::try_from_slice(&[]).is_err());
+    let mut cjk = false;
+    let mut icons = false;
+    for (name, file) in font_files() {
+        let font = FontRef::try_from_slice(file.bytes())
+            .map_err(|_| anyhow::anyhow!("system font"))?;
+        match *name {
+            "cn" => {
+                ensure!(draws(&font, '河') && draws(&font, '流'), "CJK outlines");
+                cjk = true;
+            }
+            "icons" => {
+                ensure!(draws(&font, '\u{e8c8}') && draws(&font, '\u{e74d}'), "icon outlines");
+                icons = true;
+            }
+            _ => {}
+        }
+    }
+    Ok(serde_json::json!({"latin":latin, "cjk":cjk, "icons":icons,
+        "embedded":embedded.font_data.len(), "truncated_rejected":embedded.font_data.len()}))
 }
 
 #[test]

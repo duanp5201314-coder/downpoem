@@ -2,6 +2,12 @@
 //! No polling thread while idle. Native and tray pumps share one deadline.
 mod feed;
 mod install;
+mod restart;
+mod signature;
+mod publisher;
+pub(crate) use install::{recover_owner, recover_startup};
+pub(crate) use restart::{awaiting_restart, restart_ready, wants_frame};
+use restart::restart_confirmed;
 pub(crate) fn check_files()->anyhow::Result<()> { install::offline_files() }
 mod package;
 
@@ -11,8 +17,8 @@ use egui::{Context, Ui};
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::{sync::mpsc::{self, Receiver, TryRecvError}, time::{Duration, Instant}};
 
-pub(crate) const LABEL: &str = "River 0.1.7 Full.4";
-const CURRENT_TAG: &str = "river-v0.1.7-full.4";
+pub(crate) const LABEL: &str = "River 0.1.7 Full.5";
+const CURRENT_TAG: &str = "river-v0.1.7-full.5";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const RELEASES: &str = "https://github.com/duanp5201314-coder/downpoem/releases/latest";
 
@@ -29,6 +35,9 @@ pub(crate) struct Updates {
     progress: Option<Arc<AtomicU64>>,
     offered: Option<feed::Release>,
     prepared: Option<install::Plan>,
+    // Captured at the user's click. A changed session must not silently
+    // turn a live handover into a cold restart (or the converse).
+    requested_live: Option<bool>,
     apply: bool,
     exiting: bool,
     status: Option<&'static str>,
@@ -42,6 +51,15 @@ pub(crate) fn verify_handover(root:&std::path::Path,expected:&str)->Result<()> {
 }
 
 impl Updates {
+    fn mode_unchanged(&self, running: bool) -> bool {
+        self.requested_live == Some(running)
+    }
+    fn consent(&mut self, running: bool) {
+        self.requested_live = Some(running);
+        self.apply = true;
+        self.failed = false;
+        self.status = None;
+    }
     pub(crate) fn was_interrupted(&self)->bool { self.exiting }
     pub(crate) fn wait_ms(&self) -> u32 {
         self.due.map_or(u32::MAX, |due| {
@@ -63,7 +81,9 @@ impl River {
     }
 
     fn release_block(&self) -> Option<&'static str> {
-        if self.proxy == ProxyState::RestorePending || (!self.running && self.proxy != ProxyState::Off) {
+        if self.worker.link_lost() {
+            Some("网络进程已失联，请重新打开 River 后再更新。")
+        } else if self.proxy == ProxyState::RestorePending || (!self.running && self.proxy != ProxyState::Off) {
             Some("请先确认系统代理已恢复，再更新。")
         } else if self.running && self.worker.link.is_none() {
             Some("当前会话不支持无缝更新，请在方便时停止内核再更新。")
@@ -100,7 +120,7 @@ impl River {
         let spawn = std::thread::Builder::new().name("River update".into()).spawn(move || {
             let result = std::panic::catch_unwind(move || match target {
                 Some(r) => Outcome::Prepared(install::prepare(&r, |n| progress.store(n, Ordering::Relaxed))),
-                None => Outcome::Checked(feed::check().map_err(|_| "无法确认 GitHub 最新正式版，请稍后重试。")),
+                None => Outcome::Checked(feed::check().map_err(|e| if e.to_string()==feed::UNSIGNED { feed::UNSIGNED } else { "无法确认 GitHub 最新正式版，请稍后重试。" })),
             });
             if let Ok(value) = result {
                 let _ = tx.send(value);
@@ -114,6 +134,7 @@ impl River {
             u.status = Some("无法启动更新任务，请重试。");
             u.schedule(self.lib.check_river_updates, DAY);
         } else {
+            u.requested_live = install.then_some(self.running);
             u.job = Some(rx);
             u.progress = install.then_some(received);
             u.due = None;
@@ -143,8 +164,13 @@ impl River {
             }
             Outcome::Prepared(Ok(plan)) => {
                 u.prepared = Some(plan);
-                u.apply = self.visible && !self.park;
-                u.status = Some("校验通过，可完成更新并重启。");
+                let same = u.mode_unchanged(self.running);
+                u.apply = same && self.visible && !self.park;
+                u.status = Some(if !same {
+                    "连接状态已改变，已暂停更新。请核对上方操作后重新确认。"
+                } else if self.running {
+                    "校验通过，可完成桌面切换。"
+                } else { "校验通过，可完成更新并重启。" });
             }
             Outcome::Checked(Err(msg)) | Outcome::Prepared(Err(msg)) => {
                 u.failed = true;
@@ -158,7 +184,9 @@ impl River {
     pub(crate) fn request_update_exit(&mut self, ctx: &Context) -> bool {
         if self.updates.apply && self.updates.prepared.is_some() {
             self.updates.apply = false;
-            if self.visible && !self.park && self.release_block().is_none() {
+            if !self.updates.mode_unchanged(self.running) {
+                self.updates.status = Some("更新方式已改变，请重新确认。");
+            } else if self.visible && !self.park && self.release_block().is_none() {
                 self.updates.exiting = true;
                 self.park = false;
                 // Never close the parent launch gate during a desktop handover.
@@ -171,7 +199,7 @@ impl River {
     }
 
     pub(crate) fn take_release_update(&mut self) -> Option<install::Plan> {
-        if self.updates.exiting && self.release_block().is_none() {
+        if self.updates.exiting && self.updates.mode_unchanged(self.running) && self.release_block().is_none() {
             self.updates.prepared.take()
         } else {
             None
@@ -236,7 +264,7 @@ impl River {
                     };
                     if ui.add_enabled(blocked.is_none() && self.updates.job.is_none(), button(label, p, true)).clicked() {
                         if ready {
-                            self.updates.apply = true;
+                            self.updates.consent(self.running);
                             ui.ctx().request_repaint();
                         } else {
                             self.begin_release_job(true);
@@ -258,6 +286,14 @@ impl River {
 
 #[cfg(not(feature = "preview"))]
 pub(crate) fn offline_check() -> Result<()> {
+    restart::check()?;
+    signature::check()?;
+    let mut state = Updates::default();
+    ensure!(!state.mode_unchanged(false) && !state.mode_unchanged(true));
+    for active in [true, false] {
+        state.consent(active);
+        ensure!(state.mode_unchanged(active) && !state.mode_unchanged(!active));
+    }
     feed::offline_check()?;
     install::offline_check()?;
     package::offline_check()?;
