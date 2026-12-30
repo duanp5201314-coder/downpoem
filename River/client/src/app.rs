@@ -1138,8 +1138,19 @@ impl River {
     pub(crate) fn check_start_state() -> anyhow::Result<()> {
         use anyhow::ensure;
         let (mut view, commands) = Self::offline_display(&Context::default());
+        ensure!(!view.can_restore_core());
+        view.lib.use_bundle = false;
+        ensure!(view.can_restore_core());
+        view.running = true;
+        ensure!(!view.can_restore_core());
+        view.running = false;
+        view.importing = true;
+        ensure!(!view.can_restore_core());
+        view.importing = false;
         ensure!(view.can_open_uri());
         view.busy = true;
+        ensure!(!view.can_restore_core());
+        view.lib.use_bundle = true;
         ensure!(!view.can_open_uri());
         view.busy = false;
         view.dialog = Some(Dialog::Import);

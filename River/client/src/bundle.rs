@@ -79,16 +79,36 @@ fn same_path(left: &Path, right: &Path) -> bool {
 }
 
 fn previous_bundle(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    // Recognize only absolute local drive paths, without probing the old location.
+    let mut parts = path.components();
+    if !path.is_absolute()
+        || !matches!(parts.next(), Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        || parts.any(|part| part == Component::ParentDir)
+    {
+        return false;
+    }
     let Some(root) = path.parent().and_then(Path::parent) else {
         return false;
     };
-    if !path.is_absolute() || !same_path(path, &root.join("runtime").join("mihomo.exe")) {
+    if !same_path(path, &root.join("runtime").join("mihomo.exe")) {
         return false;
     }
     let Some(name) = root.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
     let name = name.to_ascii_lowercase();
+    // Match exact package names, never arbitrary River-* custom folders.
+    if matches!(
+        name.as_str(),
+        "river-0.1.7-desktop3"
+            | "river-0.1.7-desktop3-windows-x64"
+            | "river-0.1.7-full.1-windows-x64"
+            | "river-0.1.7-full.2-windows-x64"
+    ) {
+        return true;
+    }
     let Some(suffix) = name.strip_prefix("river") else {
         return false;
     };

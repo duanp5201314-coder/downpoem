@@ -912,6 +912,8 @@ fn run(mode: &str, series: bool) -> Result<()> {
         let panels = pages && i >= 70;
         if pages {
             crate::local_copy::illustrate_library(&mut view, i)?;
+            // Exercise the fixed-path prompt on Home at each DPI and in Settings.
+            view.lib.use_bundle = !(i % 10 == 2 || (i % 10 == 9 && view.lib.dark));
         }
         view.page = if panels {
             view.activity.illustration(i - 70);

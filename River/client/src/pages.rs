@@ -15,6 +15,31 @@ const TYPES: [&str; 5] = [
 ];
 
 impl River {
+    pub(crate) fn can_restore_core(&self) -> bool {
+        !self.lib.use_bundle && !self.running && !self.busy && !self.importing
+    }
+
+    fn restore_core_button(&mut self, ui: &mut Ui) {
+        if !ui
+            .add_enabled(self.can_restore_core(), button("恢复随附内核", self.p, false))
+            .on_hover_text("校验并使用当前 River.exe 同目录的 runtime，以后移动完整文件夹即可。")
+            .on_disabled_hover_text("请先停止内核并等待当前操作完成。")
+            .clicked()
+        {
+            return;
+        }
+        if crate::bundle::verify_portable().is_err() {
+            self.note("随包文件未通过校验，已保留原有内核设置。请重新完整解压。", true);
+            return;
+        }
+        if self.change(|l| {
+            l.exe = crate::bundle::core();
+            l.use_bundle = true;
+        }) {
+            self.note("已恢复随附内核。以后移动整个文件夹，内核路径会自动更新。", false);
+        }
+    }
+
     pub fn home(&mut self, ui: &mut Ui) {
         let p = self.p;
         ScrollArea::vertical().id_salt("overview").show(ui, |ui| {
@@ -53,6 +78,17 @@ impl River {
                         p,
                         "本机直连仅用于测试。使用代理节点前，请先导入订阅或 YAML 文件。",
                     );
+                }
+                if !self.lib.use_bundle {
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        dim(ui, p, if self.running {
+                            "内核路径已固定。要使用新目录的内核，请先停止运行。"
+                        } else {
+                            "内核路径已固定，升级后可能仍指向旧目录。"
+                        });
+                        self.restore_core_button(ui);
+                    });
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -1185,11 +1221,8 @@ impl River {
                         }
                     }
                 });
-                if !self.lib.use_bundle && ui.add_enabled(!locked && !self.importing,button("恢复随附内核",p,false)).clicked(){
-                    match crate::bundle::verify_portable(){
-                        Ok(())=>{self.change(|l|{l.exe=crate::bundle::core();l.use_bundle=true;});}
-                        Err(_)=>self.note("随包文件未通过校验，已保留原有内核设置。",true),
-                    }
+                if !self.lib.use_bundle {
+                    self.restore_core_button(ui);
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
