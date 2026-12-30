@@ -1,4 +1,6 @@
 //! UI actions and the narrow request/reply types shared with the desktop worker.
+#[path = "activity_wire.rs"]
+pub(crate) mod wire;
 use super::{Activity, Clock, Raw, River, Row, Rows, Start, Tab};
 use crate::{
     api::Api,
@@ -233,6 +235,8 @@ impl Drop for Pending {
 enum Action {
     Close(Box<Choice>),
     Sample(Sender<Event>, Wake),
+    // A wire request is inert until bound to this window's original snapshot.
+    Unbound(Option<(u64, usize)>),
 }
 pub(crate) struct Inspection {
     ticket: u64,
@@ -240,12 +244,13 @@ pub(crate) struct Inspection {
     action: Action,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 enum ResultKind {
     Reading,
-    Sample(Result<Sample, &'static str>),
-    Close(Result<Receipt, &'static str>),
+    Sample(#[serde(with = "wire::sample")] Result<Sample, &'static str>),
+    Close(#[serde(deserialize_with = "wire::close_result")] Result<Receipt, &'static str>),
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Receipt {
     Sent,
     Present,
@@ -261,6 +266,7 @@ impl Receipt {
         }
     }
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Outcome {
     ticket: u64,
     result: ResultKind,
@@ -287,6 +293,7 @@ impl Inspection {
             action,
         } = self;
         let result = match action {
+            Action::Unbound(_) => anyhow::bail!("未绑定的活动请求"),
             Action::Close(choice) => {
                 let close = || -> Result<Receipt, &'static str> {
                     let expired = "快照已过期或连接已变化，请重新读取";

@@ -2,6 +2,7 @@
 //! No polling thread while idle. Native and tray pumps share one deadline.
 mod feed;
 mod install;
+pub(crate) fn check_files()->anyhow::Result<()> { install::offline_files() }
 mod package;
 
 use crate::{app::River, design::{button, card, dim, head, switch}, platform::ProxyState};
@@ -10,8 +11,8 @@ use egui::{Context, Ui};
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::{sync::mpsc::{self, Receiver, TryRecvError}, time::{Duration, Instant}};
 
-pub(crate) const LABEL: &str = "River 0.1.7 Full.3";
-const CURRENT_TAG: &str = "river-v0.1.7-full.3";
+pub(crate) const LABEL: &str = "River 0.1.7 Full.4";
+const CURRENT_TAG: &str = "river-v0.1.7-full.4";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const RELEASES: &str = "https://github.com/duanp5201314-coder/downpoem/releases/latest";
 
@@ -34,7 +35,14 @@ pub(crate) struct Updates {
     failed: bool,
 }
 
+pub(crate) fn verify_handover(root:&std::path::Path,expected:&str)->Result<()> {
+    let input=crate::local_file::Input::open(&root.join("SHA256SUMS.txt"))?;
+    ensure!(input.size()?<=4096 && crate::core_pin::sha256(input.file())?==expected);
+    package::verify(root)
+}
+
 impl Updates {
+    pub(crate) fn was_interrupted(&self)->bool { self.exiting }
     pub(crate) fn wait_ms(&self) -> u32 {
         self.due.map_or(u32::MAX, |due| {
             due.saturating_duration_since(Instant::now()).as_millis()
@@ -55,8 +63,10 @@ impl River {
     }
 
     fn release_block(&self) -> Option<&'static str> {
-        if self.running || self.proxy != ProxyState::Off {
-            Some("请先停止内核并确认系统代理已恢复，再更新。")
+        if self.proxy == ProxyState::RestorePending || (!self.running && self.proxy != ProxyState::Off) {
+            Some("请先确认系统代理已恢复，再更新。")
+        } else if self.running && self.worker.link.is_none() {
+            Some("当前会话不支持无缝更新，请在方便时停止内核再更新。")
         } else if self.busy || self.importing || self.editor.is_some() || self.dialog.is_some()
             || self.pending_prefs.is_some() || self.web_checking || self.exit_ip_checking
             || self.unlock_checking || self.tun_log_loading {
@@ -151,7 +161,7 @@ impl River {
             if self.visible && !self.park && self.release_block().is_none() {
                 self.updates.exiting = true;
                 self.park = false;
-                self.worker.launch.close();
+                // Never close the parent launch gate during a desktop handover.
             }
         }
         if self.updates.exiting {
@@ -166,6 +176,17 @@ impl River {
         } else {
             None
         }
+    }
+
+    pub(crate) fn update_failed(&mut self,message:String) {
+        self.updates.exiting=false;
+        self.updates.apply=false;
+        self.updates.failed=true;
+        self.updates.status=Some("更新未完成，仍在使用当前版本。");
+        self.updates.schedule(self.lib.check_river_updates, DAY);
+        self.park=false;
+        self.note(message,true);
+        self.wake.request_repaint();
     }
 
     pub(crate) fn release_panel(&mut self, ui: &mut Ui, settings: bool) {
@@ -209,7 +230,10 @@ impl River {
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(caption);
                     let ready = self.updates.prepared.is_some();
-                    let label = if ready { "完成更新并重启" } else { "一键更新并重启" };
+                    let label = match (self.running,ready) {
+                        (true,false)=>"无缝更新桌面", (true,true)=>"完成桌面切换",
+                        (false,true)=>"完成更新并重启", (false,false)=>"一键更新并重启",
+                    };
                     if ui.add_enabled(blocked.is_none() && self.updates.job.is_none(), button(label, p, true)).clicked() {
                         if ready {
                             self.updates.apply = true;
@@ -219,7 +243,9 @@ impl River {
                         }
                     }
                 });
-                dim(ui, p, blocked.unwrap_or("更新后保留用户配置，旧版备份在程序目录内。本次重启不会自动启动代理。"));
+                dim(ui, p, blocked.unwrap_or(if self.running {
+                    "仅切换桌面窗口，连接由网络进程保持。若内核或 GEO 需更换，将暂停更新。"
+                } else { "保留用户配置和旧版备份。本次重启不会自动启动代理。" }));
             }
             if let Some(text) = self.updates.status {
                 if self.updates.failed { ui.colored_label(p.error, text); }
@@ -233,6 +259,7 @@ impl River {
 #[cfg(not(feature = "preview"))]
 pub(crate) fn offline_check() -> Result<()> {
     feed::offline_check()?;
+    install::offline_check()?;
     package::offline_check()?;
     let (mut view, commands) = River::offline_display(&Context::default());
     // Old encrypted libraries contain this exact JSON shape after DPAPI.

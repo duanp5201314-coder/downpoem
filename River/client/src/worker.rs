@@ -29,6 +29,7 @@ use windows_sys::Win32::{
 pub struct Wake {
     repaint: Arc<Mutex<Option<winit::event_loop::EventLoopProxy<()>>>>,
     thread_id: u32,
+    host: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Wake {
@@ -36,6 +37,7 @@ impl Wake {
         Self {
             repaint: Arc::default(),
             thread_id: unsafe { GetCurrentThreadId() },
+            host: None,
         }
     }
 
@@ -43,7 +45,11 @@ impl Wake {
         *self.repaint.lock().unwrap_or_else(|e| e.into_inner()) = target;
     }
 
+    pub(crate) fn for_host(notify: impl Fn() + Send + Sync + 'static) -> Self {
+        Self { host: Some(Arc::new(notify)), ..Self::new() }
+    }
     pub fn request_repaint(&self) {
+        if let Some(notify) = &self.host { notify(); return; }
         // New worker data needs one redraw. egui's request_repaint()
         // also schedules another pass. Leave that path for GUI-driven work,
         // including animation, pointer feedback and layout changes.
@@ -61,6 +67,8 @@ impl Wake {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Command {
     Start {
         slot: usize,
@@ -97,7 +105,7 @@ pub enum Command {
     },
     Mode(String),
     Refresh,
-    Connections(u64, std::sync::Weak<()>),
+    Connections(u64, #[serde(skip)] std::sync::Weak<()>),
     CloseAllConnections,
     FlushCache {
         fakeip: bool,
@@ -130,18 +138,23 @@ pub enum Command {
     WatchTraffic(Source, u64),
     Quit,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Event {
     Ready(String, String, bool),
     TunCaps(crate::tunnel::ServiceCaps),
     Memory(u64),
     WebUiInfo(u16, String),
     TunLogSample(Result<(Vec<(String, String, String)>, usize, bool, bool), String>),
+    #[serde(skip)]
     WebChecks(Result<Vec<crate::diagnostics::WebResult>, String>),
+    #[serde(skip)]
     ExitIp(Result<crate::diagnostics::ExitIpInfo, String>),
+    #[serde(skip)]
     UnlockChecks(Result<Vec<crate::diagnostics::UnlockItem>, String>),
     Reloaded(String, Vec<Group>),
     ConnectionsClosed,
-    CacheFlushed(&'static str),
+    CacheFlushed(#[serde(deserialize_with = "crate::worker_wire::cache_message")] crate::worker_wire::Label),
     ProxyGuarded,
     Providers(Result<(Vec<crate::api::ProviderInfo>, Vec<crate::api::ProviderInfo>), String>),
     ProviderUpdated(
@@ -161,24 +174,42 @@ pub enum Event {
     Groups(Vec<Group>),
     Remember(usize, String, String),
     SelectionSkipped(usize),
+    #[serde(skip)]
     Checked(Option<crate::independence::Report>),
+    #[serde(skip)]
     Catalog(Result<profiles::Catalog, String>),
+    #[serde(skip)]
     Migrate(Result<Box<crate::migration::Plan>, String>),
     Rules(Vec<Rule>),
-    Traffic(Traffic, Instant, u64),
-    Interface(Option<Counters>, Instant, u64),
+    Traffic(
+        #[serde(with = "crate::worker_wire::traffic")] Traffic,
+        #[serde(skip, default = "Instant::now")] Instant,
+        u64,
+    ),
+    Interface(Option<Counters>, #[serde(skip, default = "Instant::now")] Instant, u64),
     TrafficError(String, u64),
-    Connections(u64, Result<crate::activity::Snapshot, &'static str>),
+    Connections(
+        u64,
+        #[serde(with = "crate::activity::wire::connections")]
+        Result<crate::activity::Snapshot, &'static str>,
+    ),
     Inspection(crate::activity::Outcome),
     Delay(String, u64, Option<u64>),
     Error(String),
     Done,
+    #[serde(skip)]
     Imported(Result<crate::app::ImportResult, String>),
+    #[serde(skip)]
     Automatic(usize, Result<profiles::Profile, String>),
+    #[serde(skip)]
     Archive(Result<crate::archive::Outcome, String>),
+    #[serde(skip)]
     Offline(Result<crate::extensions::ImportReview, String>),
+    #[serde(skip)]
     LibraryPlan(Result<Box<crate::local_copy::Collection>, String>),
+    #[serde(skip)]
     FileUpdate(crate::manual_update::Response),
+    #[serde(skip)]
     Compiled(
         usize,
         bool,
@@ -353,6 +384,7 @@ impl Drop for Runtime {
     }
 }
 pub struct Worker {
+    pub(crate) link: Option<crate::continuity::Link>,
     tx: Sender<Command>,
     pub(crate) launch: Arc<LaunchCheck>,
     notify: Option<Arc<Signal>>,
@@ -383,6 +415,7 @@ fn request_end(
 impl Worker {
     pub(crate) fn end_notifier(&self) -> Option<Box<dyn FnOnce()>> {
         use std::os::windows::io::{AsHandle, AsRawHandle};
+        if let Some(link) = &self.link { return Some(link.end_notifier()); }
         // A duplicate of our own thread handle remains valid independently
         // of field drop order. It signals after proxy restore and Life::drop.
         let task = self.task.as_ref()?.as_handle().try_clone_to_owned().ok()?;
@@ -409,6 +442,7 @@ impl Worker {
                 rx,
                 events,
                 task: None,
+                link: None,
             },
             commands,
         )
@@ -429,9 +463,11 @@ impl Worker {
             rx,
             events,
             task: Some(task),
+            link: None,
         }
     }
     pub fn send(&self, cmd: Command) -> bool {
+        if let Some(link) = &self.link { return link.send(cmd); }
         if self.tx.send(cmd).is_err() {
             return false;
         }
@@ -443,6 +479,7 @@ impl Worker {
 }
 impl Drop for Worker {
     fn drop(&mut self) {
+        if let Some(link) = self.link.take() { drop(link); return; }
         self.launch.close();
         let _ = self.send(Command::Quit);
         if let Some(task) = self.task.take() {

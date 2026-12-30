@@ -11,7 +11,7 @@ use crate::{
 };
 use egui::{Align, Layout, RichText, ScrollArea, Ui};
 use operations::{Choice, Pending, Proof};
-pub(crate) use operations::{Inspection, Outcome};
+pub(crate) use operations::{wire, Inspection, Outcome};
 use serde::{
     de::{SeqAccess, Visitor},
     Deserialize, Deserializer,
@@ -155,12 +155,15 @@ fn connection_start<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Start>, D:
     Ok(optional_text(d)?.as_deref().and_then(Start::parse))
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, Deserialize)]
 struct Row {
+    #[serde(deserialize_with = "connection_id")]
     id: Option<ConnectionId>,
+    #[serde(serialize_with = "wire::write_start", deserialize_with = "connection_start")]
     start: Option<Start>,
     target: String,
-    protocol: &'static str,
+    #[serde(deserialize_with = "wire::protocol")]
+    protocol: crate::worker_wire::Label,
     rule: String,
     process: String,
     chain: String,
@@ -250,7 +253,7 @@ impl From<Raw> for Row {
     }
 }
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug, serde::Serialize, Deserialize)]
 struct Rows {
     count: usize,
     top: Vec<Row>,

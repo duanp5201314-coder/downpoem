@@ -240,13 +240,17 @@ pub(crate) fn submit_command(
 impl River {
     pub fn new(dir: PathBuf, lib: Library) -> Self {
         let wake = Wake::new();
+        let worker = Worker::new(dir.clone(), wake.clone());
+        Self::with_worker(dir, lib, wake, worker)
+    }
+
+    pub(crate) fn with_worker(dir: PathBuf, lib: Library, wake: Wake, worker: Worker) -> Self {
         let c = wake.clone();
         let mut tray = Tray::new(LOGO.to_vec(), 64, move || c.request_repaint());
         let mut message = tray
             .as_ref()
             .err()
             .map(|e| (e.to_owned(), true, Instant::now()));
-        let worker = Worker::new(dir.clone(), wake.clone());
         let mut hotkey_statuses = platform::disabled_hotkeys();
         if let Ok(tray) = tray.as_mut() {
             if !worker.end_notifier().is_some_and(|finish| tray.watch_session_end(finish)) {
@@ -1334,7 +1338,7 @@ impl River {
                 .unwrap_or(0);
         }
     }
-    fn handle(&mut self, ev: Event) {
+    pub(crate) fn handle(&mut self, ev: Event) {
         // A read may finish after a hide/show pair or a round trip through
         // another page. Matching just the current source would accept it.
         if matches!(&ev,Event::Traffic(_,_,e)|Event::Interface(_,_,e)|Event::TrafficError(_,e)
@@ -1965,6 +1969,7 @@ impl River {
             ui.horizontal_wrapped(|ui| {
                 if ui.small_button("取消本次启动").clicked() {
                     if self.worker.launch.cancel() {
+                if let Some(link) = &self.worker.link { link.cancel_launch(); }
                         self.note("已取消本次启动，正在结束检查。", false);
                     } else {
                         self.note(CANCEL_MISSED, false);

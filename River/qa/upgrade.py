@@ -25,6 +25,7 @@ def cases(app):
         ("full", desktop.replace("Desktop3", "Full.1")),
         ("candidate", desktop.replace("Desktop3", "Full.2")),
         ("updater", desktop.replace("Desktop3", "Full.3")),
+        ("seamless", desktop.replace("Desktop3", "Full.4")),
         ("inner", r"D:\never-print\River-v0.1.7-x64\runtime\mihomo.exe"),
     ]:
         yield key, old, path, None, "随包"

@@ -63,14 +63,18 @@ def main(args):
     rows=[]
     cases=[('policy',['--check-tun-state'],0),('badPolicy',['--check-tun-state','extra'],2),
            ('badRead',['--tun-status','extra'],2),('policyAgain',['--check-tun-state'],0),
-           ('updater',['--check-updater'],0),('badUpdater',['--check-updater','extra'],2)]
+           ('updater',['--check-updater'],0),('badUpdater',['--check-updater','extra'],2),
+           ('handover',['--check-seamless'],0), ('badHandover',['--check-seamless','extra'],2),
+           ('noOwner',['--river-desktop-v1'],2), ('noPipe',['--check-seamless-peer'],2),
+           ('exchange',['--check-seamless-files'],0), ('badExchange',['--check-seamless-files','extra'],2)]
     if args.observe: cases.append(('readOnly',['--tun-status'],0))
     for name,options,expected in cases:
         assert sha(plain_file(app))==digests['River.exe']
-        result=subprocess.run([app,*options],cwd=out,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+        local_env=env if name!='exchange' else dict(env,TEMP=str(out.resolve()),TMP=str(out.resolve()))
+        result=subprocess.run([app,*options],cwd=out,env=local_env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,creationflags=subprocess.CREATE_NO_WINDOW,timeout=25)
         if args.observe: assert state()==before, 'Connectivity changed'
-        assert result.returncode==expected,(name,result.returncode,result.stderr[:100] if name=='policy' else '')
+        assert result.returncode==expected,(name,result.returncode,result.stderr[:256] if name in ('policy','handover','exchange') else '')
         stdout=result.stdout.decode('utf8').strip()
         assert not result.stderr
         if name=='readOnly':
@@ -87,6 +91,10 @@ def main(args):
                     assert ('未标明失败阶段' in stdout)==(detail not in range(1101,1111))
             assert not any(token in stdout for token in ['://','\\','@','{','private-marker'])
             print('Read-only:',stdout)
+        elif name=='handover':
+            assert stdout=='River · offline handover OK'
+        elif name=='exchange':
+            assert stdout=='River · offline exchange OK'
         elif name=='updater':
             assert stdout=='River · offline updater OK'
         elif expected==0:

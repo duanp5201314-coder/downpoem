@@ -119,6 +119,17 @@ pub enum Dispatch {
 }
 
 impl Instance {
+    // Only an authenticated child of our network owner calls this. The owner
+    // keeps the actual mutex and library lock through desktop replacement.
+    pub(crate) fn for_desktop() -> Result<Self> {
+        let id = windows_sys::w!("Local\\River.Mihomo.6183741F-CC3D-46A8-BF9D-56A4468BFDF8.Show");
+        let event = unsafe { OpenEventW(0x00100000, 0, id) }; // SYNCHRONIZE
+        if event.is_null() { return Err("找不到网络进程的窗口事件".into()); }
+        let show = unsafe { OwnedHandle::from_raw_handle(event) };
+        let lock = show.try_clone().map_err(|_| "无法复制窗口事件")?;
+        Ok(Self { show, _lock: lock })
+    }
+
     pub fn requested(&self) -> bool {
         unsafe { WaitForSingleObject(self.show.as_raw_handle(), 0) == WAIT_OBJECT_0 }
     }
@@ -1307,7 +1318,7 @@ impl Backend for Windows {
 
 pub(crate) mod guard;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProxyState {
     Off,
     On,

@@ -189,10 +189,36 @@ fn recover_open_error(
     }
 }
 
+fn window_attributes()->winit::window::WindowAttributes {
+        let data = design::icon_data();
+        let icon = Icon::from_rgba(data.rgba, data.width, data.height).ok();
+        let attrs = Window::default_attributes()
+            .with_title("River  ·  Mihomo")
+            .with_window_icon(icon)
+            .with_visible(false)
+            .with_inner_size(LogicalSize::new(1020., 712.))
+            .with_min_inner_size(LogicalSize::new(870., 640.));
+        attrs
+}
+
+// Win32 permits a hidden top-level window before run_app_on_demand. Keep
+// this very HWND for the first frame, without bringing up a second tray.
+#[cfg(not(feature="preview"))]
+#[allow(deprecated)]
+pub(crate) fn prepare_desktop(events:&EventLoop<()>)->Result<Window,String>{
+    events.create_window(window_attributes()).map_err(|e|e.to_string())
+}
+
 pub fn open(
     events: &mut EventLoop<()>,
     app: &mut River,
     instance: &Instance,
+) -> Result<(), String> {
+    open_prepared(events, app, instance, None)
+}
+
+pub(crate) fn open_prepared(
+    events:&mut EventLoop<()>, app:&mut River, instance:&Instance, prepared:Option<Window>,
 ) -> Result<(), String> {
     let was_parked = app.park;
     let mut shell = Shell {
@@ -200,6 +226,7 @@ pub fn open(
         instance,
         proxy: events.create_proxy(),
         view: None,
+        prepared,
         repaint: None,
         check: Instant::now(),
         error: None,
@@ -229,6 +256,7 @@ struct Shell<'a> {
     instance: &'a Instance,
     proxy: EventLoopProxy<()>,
     view: Option<View>,
+    prepared: Option<Window>,
     repaint: Option<Instant>,
     check: Instant,
     error: Option<String>,
@@ -253,16 +281,12 @@ impl View {
         events: &ActiveEventLoop,
         proxy: EventLoopProxy<()>,
         app: &mut River,
+        prepared: Option<Window>,
     ) -> Result<Self, String> {
-        let data = design::icon_data();
-        let icon = Icon::from_rgba(data.rgba, data.width, data.height).ok();
-        let attrs = Window::default_attributes()
-            .with_title("River  ·  Mihomo")
-            .with_window_icon(icon)
-            .with_visible(false)
-            .with_inner_size(LogicalSize::new(1020., 712.))
-            .with_min_inner_size(LogicalSize::new(870., 640.));
-        let window = events.create_window(attrs).map_err(|e| e.to_string())?;
+        let window = match prepared {
+            Some(window) => window,
+            None => events.create_window(window_attributes()).map_err(|e|e.to_string())?,
+        };
         if let Some(display) = window.current_monitor() {
             let pos = display.position();
             let size = display.size();
@@ -580,7 +604,7 @@ impl Shell<'_> {
 impl ApplicationHandler for Shell<'_> {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if !events.exiting() && self.view.is_none() {
-            match View::create(events, self.proxy.clone(), self.app) {
+            match View::create(events, self.proxy.clone(), self.app, self.prepared.take()) {
                 Ok(view) => self.view = Some(view),
                 Err(e) => self.fail(events, e),
             }

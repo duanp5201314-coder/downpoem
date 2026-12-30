@@ -66,6 +66,8 @@ mod trial;
 mod tunnel;
 mod user_data;
 mod worker;
+mod worker_wire;
+mod continuity;
 
 fn main() {
     // Check the token even when an elevated parent bypasses the UAC prompt.
@@ -78,6 +80,30 @@ fn main() {
     // user's configuration, even when a required asset is missing.
     {
         let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    #[cfg(not(feature = "preview"))]
+    if args.first().is_some_and(|v| v == "--check-seamless-files") {
+        if args.len()==1 {
+            match release_update::check_files() {
+                Ok(())=>{println!("River · offline exchange OK");std::process::exit(0);}
+                Err(e)=>eprintln!("offline exchange: {e:#}"),
+            }
+        }
+        std::process::exit(2);
+    }
+    #[cfg(not(feature="preview"))]
+    if args.first().is_some_and(|v| v == "--check-seamless") {
+        if args.len()==1 {
+            match continuity::offline_check() {
+                Ok(()) => {println!("River · offline handover OK");std::process::exit(0);}
+                Err(e) => eprintln!("offline handover: {e:#}"),
+            }
+        }
+        std::process::exit(2);
+    }
+    #[cfg(not(feature="preview"))]
+    if args.len()==1 && args[0].to_str().is_some_and(|v| matches!(v,"--check-seamless-peer"|"--check-seamless-reject"|"--check-seamless-link")) {
+        std::process::exit(if continuity::lab_child(args[0].to_str().unwrap()).is_ok(){0}else{2});
+    }
     #[cfg(not(feature = "preview"))]
     if args.first().is_some_and(|v| v == "--check-updater") {
         if args.len() == 1 && release_update::offline_check().is_ok() {
@@ -177,6 +203,10 @@ fn main() {
             std::process::exit(code);
         }
     }
+    #[cfg(not(feature = "preview"))]
+    if std::env::args_os().skip(1).eq([std::ffi::OsString::from(continuity::DESKTOP)]) {
+        std::process::exit(if continuity::desktop().is_ok() {0} else {2});
+    }
     if let Some(code) = tunnel::bootstrap() {
         std::process::exit(code)
     }
@@ -242,6 +272,11 @@ fn run() -> Result<(), String> {
     // directory and proxy journal are shared by sessions of the same user.
     #[cfg(not(feature = "preview"))]
     let _directory_guard = platform::lock_library(&dir)?;
+    #[cfg(not(feature = "preview"))]
+    if normal {
+        return continuity::start(dir, _directory_guard, owner, updated_launch(),
+            silent_arg(std::env::args_os().skip(1)), incoming_uri.is_some());
+    }
     let lib = profiles::Library::open_desktop(&dir).map_err(|e| e.to_string())?;
     let mut event_loop = native::event_loop()?;
     let mut client = app::River::new(dir, lib);

@@ -22,7 +22,7 @@ const LOG_BYTES: usize = 64 * 1024;
 const LOG_LINE: usize = 4096;
 const LOG_ROWS: usize = 32;
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 pub(crate) struct ConnectionId(String);
 impl ConnectionId {
     pub(crate) fn parse(value: String) -> Option<Self> {

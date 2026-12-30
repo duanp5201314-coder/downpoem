@@ -63,6 +63,17 @@ impl LaunchCheck {
         self.0.load(SeqCst) == Self::CLOSED
     }
 
+    // Progress is mirrored only into the desktop's separate, non-authoritative
+    // copy. Cancellation always goes back to the process running preflight.
+    pub(crate) fn display_sample(&self) -> (bool, u16) {
+        (self.waiting(), self.1.load(SeqCst))
+    }
+    pub(crate) fn display_update(&self, checking: bool, sample: u16) {
+        self.1.store(sample, SeqCst);
+        if !self.closed() {
+            self.0.store(if checking { Self::CHECKING } else { Self::IDLE }, SeqCst);
+        }
+    }
     pub(crate) fn waiting(&self) -> bool {
         self.0.load(SeqCst) == Self::CHECKING
     }

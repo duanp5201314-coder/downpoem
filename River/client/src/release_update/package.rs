@@ -28,7 +28,7 @@ pub(super) const FILES: [&str; 13] = [
     "SHA256SUMS.txt",
     "River.exe",
 ];
-const MANIFEST: &str = "SHA256SUMS.txt";
+pub(super) const MANIFEST: &str = "SHA256SUMS.txt";
 const MIB: u64 = 1024 * 1024;
 
 fn account(name: &str, bytes: u64, total: &mut u64) -> Result<()> {
@@ -62,19 +62,32 @@ fn manifest(text: &str) -> Result<[Option<&str>; FILES.len()]> {
 /// Pin local ancestors and reject reparse points and hard links on every open.
 /// Unrelated files, including any user additions, are outside the update set.
 pub(super) fn verify(dir: &Path) -> Result<()> {
+    inventory(dir).map(drop)
+}
+
+// The manifest digest and all comparisons come from the same pinned read.
+// Include SHA256SUMS.txt itself, which can change even when only case or
+// newline conventions in the manifest differ.
+pub(super) fn inventory(dir: &Path) -> Result<(String, [String; FILES.len()])> {
     let mut total = 0;
     let list = Input::open(&dir.join(MANIFEST))?;
     account(MANIFEST, list.size()?, &mut total)?;
     let mut text = String::new();
     list.file().read_to_string(&mut text)?;
-    for (name, hash) in FILES.into_iter().zip(manifest(&text)?) {
-        if let Some(expected) = hash {
+    let digest = sha256(text.as_bytes())?;
+    let mut hashes = std::array::from_fn(|_| String::new());
+    for (i, (name, hash)) in FILES.into_iter().zip(manifest(&text)?).enumerate() {
+        hashes[i] = if let Some(expected) = hash {
             let file = Input::open(&dir.join(name))?;
             account(name, file.size()?, &mut total)?;
-            ensure!(sha256(file.file())?.eq_ignore_ascii_case(expected), "发行文件校验失败");
-        }
+            let measured = sha256(file.file())?;
+            ensure!(measured.eq_ignore_ascii_case(expected), "发行文件校验失败");
+            measured
+        } else {
+            digest.clone()
+        };
     }
-    Ok(())
+    Ok((digest, hashes))
 }
 
 fn entry_index(raw: &[u8], prefix: &str, mode: Option<u32>) -> Result<usize> {

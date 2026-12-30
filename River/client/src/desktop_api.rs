@@ -2,7 +2,7 @@
 //! in the desktop target, with no corresponding service or pipe dispatch.
 include!("api.rs");
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProviderInfo {
     pub name: String,
     pub vehicle: String,
