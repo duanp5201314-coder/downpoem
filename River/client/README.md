@@ -1,6 +1,10 @@
-# River 0.1.7 安全候选版实现边界
+# River 0.1.7 Full.3 实现边界
 
-本目录对应独立候选。构建从[上一级说明](../README.md)开始，普通权限、离线、仅指定 release 二进制。不要运行或生成桌面测试程序。不要在依赖现有 TUN 联网时启动本候选桌面。
+本目录对应 Full.3 正式版。构建从[上一级说明](../README.md)开始，普通权限、离线、仅指定 release 二进制。不要运行或生成桌面测试程序。不要在依赖现有 TUN 联网时启动本版桌面。
+
+## 客户端更新
+
+`src/release_update.rs` 管理自动及手动检查、下载进度与退出条件。`release_update/feed.rs` 限定公开仓库、标签、资产和 HTTPS 地址，`package.rs` 验证完整包，`install.rs` 只按固定清单在同卷切换。版本号位于 LABEL 和 CURRENT_TAG。正式版使用 `river-vX.Y.Z-full.N`，附件与 ZIP 根目录同名，压缩包名为 `River-X.Y.Z-Full.N-Windows-x64.zip`，另附同名追加 `.sha256` 的校验文件。校验文件只有一行小写摘要、两个空格和 ZIP 文件名。包结构变更时需要手动升级。
 
 ## 入口与配置
 

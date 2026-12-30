@@ -144,6 +144,7 @@ pub struct Form {
     pub error: String,
 }
 pub struct River {
+    pub(crate) updates: crate::release_update::Updates,
     pub dir: PathBuf,
     pub lib: Library,
     pub page: Page,
@@ -309,6 +310,7 @@ impl River {
         let latency_timeout_draft = lib.effective_latency_timeout().to_string();
         let by_latency = lib.default_by_latency;
         Self {
+            updates: Default::default(),
             dir,
             lib,
             page: Page::Home,
@@ -2097,6 +2099,7 @@ impl River {
     }
 
     pub fn drain(&mut self) {
+        self.poll_release_checks();
         let mut updated = false;
         while let Ok(event) = self.worker.rx.try_recv() {
             updated = true;
@@ -2133,7 +2136,7 @@ impl River {
         self.sync_tray();
         loop {
             self.drain();
-            let timeout = self.schedule_tick();
+            let timeout = self.schedule_tick().min(self.updates.wait_ms());
             match self.action() {
                 Some(TrayAction::Exit) => return Ok(false),
                 Some(TrayAction::Show | TrayAction::ToggleWindow) => return Ok(true),
@@ -2163,6 +2166,9 @@ impl River {
     pub fn draw(&mut self, ctx: &Context) {
         self.sync_system_theme(ctx);
         self.drain();
+        if self.request_update_exit(ctx) {
+            return;
+        }
         if self.deferred_uri && self.can_open_uri() {
             self.consume_pending_uri();
         }

@@ -43,6 +43,7 @@ impl River {
     pub fn home(&mut self, ui: &mut Ui) {
         let p = self.p;
         ScrollArea::vertical().id_salt("overview").show(ui, |ui| {
+            self.release_panel(ui, false);
             let width = ui.available_width();
             card(p).show(ui, |ui| {
                 ui.set_min_width((width - 42.).max(200.));
@@ -1172,6 +1173,7 @@ impl River {
     pub fn settings(&mut self, ui: &mut Ui) {
         let p = self.p;
         ScrollArea::vertical().id_salt("settings").show(ui, |ui| {
+            self.release_panel(ui, true);
             let locked = self.running || self.busy;
             // Keep the saved endpoint identical to the running listener. A
             // failed replacement must never publish an unverified port.
@@ -1697,7 +1699,7 @@ Get-FileHash -Algorithm SHA256 -LiteralPath 'C:\Program Files\RiverTun\RiverTun.
             });
             card(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                head(ui, concat!("River  ", env!("CARGO_PKG_VERSION")));
+                head(ui, crate::release_update::LABEL);
                 ui.horizontal(|ui| {
                     ui.label("配置变更时自动加密备份");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

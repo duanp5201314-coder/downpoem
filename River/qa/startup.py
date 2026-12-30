@@ -62,7 +62,8 @@ def main(args):
     env=environment(out)
     rows=[]
     cases=[('policy',['--check-tun-state'],0),('badPolicy',['--check-tun-state','extra'],2),
-           ('badRead',['--tun-status','extra'],2),('policyAgain',['--check-tun-state'],0)]
+           ('badRead',['--tun-status','extra'],2),('policyAgain',['--check-tun-state'],0),
+           ('updater',['--check-updater'],0),('badUpdater',['--check-updater','extra'],2)]
     if args.observe: cases.append(('readOnly',['--tun-status'],0))
     for name,options,expected in cases:
         assert sha(plain_file(app))==digests['River.exe']
@@ -86,6 +87,8 @@ def main(args):
                     assert ('未标明失败阶段' in stdout)==(detail not in range(1101,1111))
             assert not any(token in stdout for token in ['://','\\','@','{','private-marker'])
             print('Read-only:',stdout)
+        elif name=='updater':
+            assert stdout=='River · offline updater OK'
         elif expected==0:
             assert stdout=='River 0.1.7 · offline TUN state OK'
         else:

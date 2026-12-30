@@ -148,6 +148,8 @@ pub struct Library {
     pub latency_timeout_ms: u32,
     #[serde(default)]
     pub auto_backup_on_change: bool,
+    #[serde(default = "default_true")]
+    pub check_river_updates: bool,
 }
 impl Default for Library {
     fn default() -> Self {
@@ -174,6 +176,7 @@ impl Default for Library {
             latency_url: String::new(),
             latency_timeout_ms: 0,
             auto_backup_on_change: false,
+            check_river_updates: true,
         }
     }
 }

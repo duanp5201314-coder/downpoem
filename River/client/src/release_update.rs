@@ -1,0 +1,277 @@
+//! Desktop application updates are independent of subscription refresh.
+//! No polling thread while idle. Native and tray pumps share one deadline.
+mod feed;
+mod install;
+mod package;
+
+use crate::{app::River, design::{button, card, dim, head, switch}, platform::ProxyState};
+use anyhow::{ensure, Result};
+use egui::{Context, Ui};
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+use std::{sync::mpsc::{self, Receiver, TryRecvError}, time::{Duration, Instant}};
+
+pub(crate) const LABEL: &str = "River 0.1.7 Full.3";
+const CURRENT_TAG: &str = "river-v0.1.7-full.3";
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+const RELEASES: &str = "https://github.com/duanp5201314-coder/downpoem/releases/latest";
+
+enum Outcome {
+    Checked(Result<Option<feed::Release>, &'static str>),
+    Prepared(Result<install::Plan, &'static str>),
+}
+
+#[derive(Default)]
+pub(crate) struct Updates {
+    desktop: bool,
+    due: Option<Instant>,
+    job: Option<Receiver<Outcome>>,
+    progress: Option<Arc<AtomicU64>>,
+    offered: Option<feed::Release>,
+    prepared: Option<install::Plan>,
+    apply: bool,
+    exiting: bool,
+    status: Option<&'static str>,
+    failed: bool,
+}
+
+impl Updates {
+    pub(crate) fn wait_ms(&self) -> u32 {
+        self.due.map_or(u32::MAX, |due| {
+            due.saturating_duration_since(Instant::now()).as_millis()
+                .clamp(1, (u32::MAX - 1) as u128) as u32
+        })
+    }
+
+    fn schedule(&mut self, enabled: bool, delay: Duration) {
+        self.due = (self.desktop && enabled && self.job.is_none() && self.prepared.is_none())
+            .then(|| Instant::now() + delay);
+    }
+}
+
+impl River {
+    pub(crate) fn enable_release_checks(&mut self) {
+        self.updates.desktop = true;
+        self.updates.schedule(self.lib.check_river_updates, Duration::from_secs(8));
+    }
+
+    fn release_block(&self) -> Option<&'static str> {
+        if self.running || self.proxy != ProxyState::Off {
+            Some("请先停止内核并确认系统代理已恢复，再更新。")
+        } else if self.busy || self.importing || self.editor.is_some() || self.dialog.is_some()
+            || self.pending_prefs.is_some() || self.web_checking || self.exit_ip_checking
+            || self.unlock_checking || self.tun_log_loading {
+            Some("请先完成当前操作或编辑，再更新。")
+        } else if self.port.parse::<u16>().ok() != Some(self.lib.port)
+            || self.latency_url_draft != self.lib.latency_url
+            || self.latency_timeout_draft != self.lib.effective_latency_timeout().to_string()
+            || self.bypass_draft != self.lib.custom_bypass || !self.rule_text.is_empty() {
+            Some("还有未保存的设置或规则，请先保存或撤销。")
+        } else {
+            None
+        }
+    }
+
+    fn begin_release_job(&mut self, install: bool) {
+        if !self.updates.desktop || self.updates.job.is_some() || self.updates.prepared.is_some() {
+            return;
+        }
+        let target = if install {
+            if self.release_block().is_some() || self.updates.offered.is_none() {
+                return;
+            }
+            self.updates.offered.clone()
+        } else {
+            None
+        };
+        let wake = self.wake.clone();
+        let received = Arc::new(AtomicU64::new(0));
+        let progress = received.clone();
+        let (tx, rx) = mpsc::channel();
+        let spawn = std::thread::Builder::new().name("River update".into()).spawn(move || {
+            let result = std::panic::catch_unwind(move || match target {
+                Some(r) => Outcome::Prepared(install::prepare(&r, |n| progress.store(n, Ordering::Relaxed))),
+                None => Outcome::Checked(feed::check().map_err(|_| "无法确认 GitHub 最新正式版，请稍后重试。")),
+            });
+            if let Ok(value) = result {
+                let _ = tx.send(value);
+            }
+            drop(tx);
+            wake.request_repaint();
+        });
+        let u = &mut self.updates;
+        u.failed = spawn.is_err();
+        if u.failed {
+            u.status = Some("无法启动更新任务，请重试。");
+            u.schedule(self.lib.check_river_updates, DAY);
+        } else {
+            u.job = Some(rx);
+            u.progress = install.then_some(received);
+            u.due = None;
+            u.status = Some(if install { "正在下载并校验完整包，请保持窗口打开…" } else { "正在检查 GitHub 正式版…" });
+        }
+    }
+
+    pub(crate) fn poll_release_checks(&mut self) {
+        if !self.updates.desktop { return; }
+        if self.updates.due.is_some_and(|at| Instant::now() >= at) {
+            self.updates.due = None;
+            if self.lib.check_river_updates { self.begin_release_job(false); }
+        }
+        let u = &mut self.updates;
+        let Some(job) = &u.job else { return };
+        let outcome = match job.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Outcome::Checked(Err("更新任务中断，请重试。")),
+            Ok(value) => value,
+        };
+        u.job = None;
+        u.progress = None;
+        match outcome {
+            Outcome::Checked(Ok(value)) => {
+                u.offered = value;
+                u.status = u.offered.is_none().then_some("未发现更新的正式版。");
+            }
+            Outcome::Prepared(Ok(plan)) => {
+                u.prepared = Some(plan);
+                u.apply = self.visible && !self.park;
+                u.status = Some("校验通过，可完成更新并重启。");
+            }
+            Outcome::Checked(Err(msg)) | Outcome::Prepared(Err(msg)) => {
+                u.failed = true;
+                u.status = Some(msg);
+            }
+        }
+        u.schedule(self.lib.check_river_updates, DAY);
+        self.wake.request_repaint();
+    }
+
+    pub(crate) fn request_update_exit(&mut self, ctx: &Context) -> bool {
+        if self.updates.apply && self.updates.prepared.is_some() {
+            self.updates.apply = false;
+            if self.visible && !self.park && self.release_block().is_none() {
+                self.updates.exiting = true;
+                self.park = false;
+                self.worker.launch.close();
+            }
+        }
+        if self.updates.exiting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        self.updates.exiting
+    }
+
+    pub(crate) fn take_release_update(&mut self) -> Option<install::Plan> {
+        if self.updates.exiting && self.release_block().is_none() {
+            self.updates.prepared.take()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn release_panel(&mut self, ui: &mut Ui, settings: bool) {
+        if !settings && self.updates.offered.is_none() { return; }
+        let p = self.p;
+        card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                head(ui, LABEL);
+                if settings {
+                    let idle = self.updates.desktop && self.updates.job.is_none() && self.updates.prepared.is_none();
+                    if ui.add_enabled(idle, button("检查更新", p, false)).clicked() {
+                        self.begin_release_job(false);
+                    }
+                }
+                ui.hyperlink_to("GitHub 版本说明", RELEASES);
+            });
+            if settings {
+                ui.horizontal_wrapped(|ui| {
+                    if switch(ui, p, self.lib.check_river_updates).clicked()
+                        && self.change(|l| l.check_river_updates = !l.check_river_updates)
+                    {
+                        self.updates.schedule(self.lib.check_river_updates, Duration::from_secs(1));
+                    }
+                    ui.label("启动后及每 24 小时自动检查 GitHub 正式版");
+                });
+                dim(ui, p, "只检查版本，不自动安装。检查时不会上传订阅或配置。");
+            }
+            if let Some(r) = &self.updates.offered {
+                let caption = format!("可更新至 {}  ·  {:.1} MiB",
+                    r.name.trim_end_matches("-Windows-x64.zip").replace('-', " "), r.size as f64 / 1048576.);
+                let blocked = self.release_block();
+                if let Some(received) = &self.updates.progress {
+                    let bytes = received.load(Ordering::Relaxed);
+                    let fraction = bytes as f32 / r.size as f32;
+                    let text = if bytes == r.size { "正在校验并解压…".into() }
+                        else { format!("已下载 {:.1} / {:.1} MiB", bytes as f64 / 1048576., r.size as f64 / 1048576.) };
+                    ui.add(egui::ProgressBar::new(fraction).text(text));
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(caption);
+                    let ready = self.updates.prepared.is_some();
+                    let label = if ready { "完成更新并重启" } else { "一键更新并重启" };
+                    if ui.add_enabled(blocked.is_none() && self.updates.job.is_none(), button(label, p, true)).clicked() {
+                        if ready {
+                            self.updates.apply = true;
+                            ui.ctx().request_repaint();
+                        } else {
+                            self.begin_release_job(true);
+                        }
+                    }
+                });
+                dim(ui, p, blocked.unwrap_or("更新后保留用户配置，旧版备份在程序目录内。本次重启不会自动启动代理。"));
+            }
+            if let Some(text) = self.updates.status {
+                if self.updates.failed { ui.colored_label(p.error, text); }
+                else { dim(ui, p, text); }
+            }
+        });
+        ui.add_space(4.);
+    }
+}
+
+#[cfg(not(feature = "preview"))]
+pub(crate) fn offline_check() -> Result<()> {
+    feed::offline_check()?;
+    package::offline_check()?;
+    let (mut view, commands) = River::offline_display(&Context::default());
+    // Old encrypted libraries contain this exact JSON shape after DPAPI.
+    let mut legacy = serde_json::to_value(&view.lib)?;
+    legacy.as_object_mut().unwrap().remove("check_river_updates");
+    let mut lib: crate::profiles::Library = serde_json::from_value(legacy.clone())?;
+    ensure!(lib.check_river_updates);
+    lib.check_river_updates = false;
+    let mut saved = serde_json::to_value(&lib)?;
+    ensure!(saved.as_object_mut().unwrap().remove("check_river_updates") == Some(false.into()));
+    ensure!(legacy == saved);
+    ensure!(!view.updates.desktop && view.updates.wait_ms() == u32::MAX);
+    ensure!(view.release_block().is_none());
+    view.running = true;
+    ensure!(view.release_block().is_some());
+    view.running = false;
+    view.proxy = ProxyState::RestorePending;
+    ensure!(view.release_block().is_some());
+    view.proxy = ProxyState::Off;
+    view.importing = true;
+    ensure!(view.release_block().is_some());
+    view.importing = false;
+    view.busy = true;
+    ensure!(view.release_block().is_some());
+    view.busy = false;
+    view.port.push('0');
+    ensure!(view.release_block().is_some());
+    view.port = format!("0{}", view.lib.port);
+    ensure!(view.release_block().is_none());
+    view.enable_release_checks();
+    ensure!(view.updates.wait_ms() <= 8000 && view.updates.job.is_none());
+    view.updates.schedule(false, DAY);
+    ensure!(view.updates.wait_ms() == u32::MAX && commands.try_recv().is_err());
+    let (send, recv) = mpsc::channel();
+    view.updates.job = Some(recv);
+    view.lib.check_river_updates = false;
+    send.send(Outcome::Checked(Ok(None))).unwrap();
+    view.poll_release_checks();
+    ensure!(view.updates.job.is_none() && !view.updates.failed && view.updates.due.is_none());
+    Ok(())
+}
+

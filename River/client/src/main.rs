@@ -54,6 +54,7 @@ mod preview;
 mod profiles;
 mod provider_mrs;
 mod refresh;
+mod release_update;
 #[cfg(not(feature = "preview"))]
 mod render_check;
 mod schedule;
@@ -77,6 +78,14 @@ fn main() {
     // user's configuration, even when a required asset is missing.
     {
         let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    #[cfg(not(feature = "preview"))]
+    if args.first().is_some_and(|v| v == "--check-updater") {
+        if args.len() == 1 && release_update::offline_check().is_ok() {
+            println!("River · offline updater OK");
+            std::process::exit(0);
+        }
+        std::process::exit(2);
+    }
     if args.iter().any(|v| v == "--river-js-stdio") {
         eprintln!("此版本已停用 JavaScript 扩展。");
         std::process::exit(1);
@@ -177,6 +186,7 @@ fn main() {
     if std::env::args_os().nth(1).is_some()
         && trial_key(std::env::args_os().skip(1)).is_none()
         && !silent_arg(std::env::args_os().skip(1))
+        && !updated_launch()
         && clash_uri_arg(std::env::args_os().skip(1)).is_none()
     {
         eprintln!("River 参数无效，未启动桌面。");
@@ -248,14 +258,15 @@ fn run() -> Result<(), String> {
         client.start();
         gate.confirm(&mut client)?;
     } else {
-        if client.lib.auto_start_core {
+        client.enable_release_checks();
+        if client.lib.auto_start_core && !updated_launch() {
             client.auto_start_on_launch();
         }
         let has_uri = incoming_uri.is_some();
         if has_uri {
             client.consume_pending_uri();
         }
-        let silent = !has_uri && (silent_arg(std::env::args_os().skip(1)) || client.lib.silent_start);
+        let silent = !updated_launch() && !has_uri && (silent_arg(std::env::args_os().skip(1)) || client.lib.silent_start);
         if silent && client.tray.is_some() {
             client.park = true;
             if !client.after_window(&owner)? {
@@ -265,10 +276,26 @@ fn run() -> Result<(), String> {
     }
     loop {
         native::open(&mut event_loop, &mut client, &owner)?;
+        #[cfg(not(feature = "preview"))]
+        if let Some(plan) = client.take_release_update() {
+            // Quiesce the tray and join the worker. Keep both locks through
+            // the switch, then allow the new process to acquire them.
+            drop(client);
+            drop(event_loop);
+            let installed = plan.install()?;
+            drop(_directory_guard);
+            drop(owner);
+            return installed.restart();
+        }
         if !client.after_window(&owner)? {
             return Ok(());
         }
     }
+}
+
+#[cfg(not(feature = "preview"))]
+fn updated_launch() -> bool {
+    std::env::args_os().skip(1).eq([std::ffi::OsString::from("--after-update")])
 }
 
 #[cfg(any(test, not(feature = "preview")))]
