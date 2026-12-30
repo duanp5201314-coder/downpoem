@@ -1,0 +1,39 @@
+# 合成数据离线验收
+
+在 River 目录中运行。需要普通权限、Windows x64 和启用断言的 Python 3.10 以上版本。以下命令用于检查自行构建的 Desktop3。不要传入当前安装目录，不要用管理权限，不要用 Python 优化模式或单独运行 fixtures 内部模块。不要启动 GUI、内核和其他 TUN。不得使用 Cargo 测试目标或运行曾被拦截的程序。
+
+先按[构建说明](../README.md)完成桌面构建，确认 builds/desk1 目录内有程序、运行库及构建清单。各项检查的输出目录必须是彼此独立、尚不存在且父目录存在的本机路径。下面的例子在源码根目录下创建独立的合成数据。每次换一组未使用过的目录名。遇到失败应停止并保留出错用例。
+
+~~~powershell
+$CommonArgs = @('--build', '.\builds\desk1')
+$Checks = [ordered]@{
+  verify = 'reg1'
+  security = 'sec1'
+  startup = 'state1'
+  coverage_offline = 'cov1'
+  complement = 'ext1'
+  display = 'display1'
+  motion = 'motion1'
+}
+foreach ($Name in $Checks.Keys) {
+  $MoreArgs = @()
+  if ($Name -in @('display', 'motion')) { $MoreArgs = @('--rounds','4') }
+  python -I -B ".\qa\$Name.py" @CommonArgs --out $Checks[$Name] @MoreArgs
+  if ($LASTEXITCODE -ne 0) { throw "检查未通过 $Name" }
+}
+& .\qa\check-acl.ps1 -SecurityOutput sec1 -RegressionOutput reg1
+~~~
+
+如使用其他构建标签，请把 desk1 改为对应目录名。不要混用不同版本的文件、清单和日志。在线观测辅助模块沿用旧工程，离线验收不调用它们，不传 --observe，也不连接任何实际服务、API 或代理端口。程序启动参数限于固定诊断分支，不运行实际桌面，不读取真实订阅。只在合成目录中验证 DPAPI、文件创建和替换。
+
+## 判读
+
+| 记录 | 预期与范围 |
+| --- | --- |
+| checks.json 主回归 | 348 次诊断和 21 次脚本拒绝。旧 216 组中覆盖 215 组，排除实际调用内核的 GEO 测试。偏好中的跟随系统现已支持，两个含旧脚本标记的备份预期返回 3。 |
+| security.json 与 acl.json | 20 次安全诊断，包括错误参数、脚本输入、合成数据创建与二次写入保护。检查 3 个私有目录、6 个私有文件及 4 个保留原状的模拟旧目录。 |
+| startup.json | 4 次状态机检查。有效输入通过，错误参数拒绝。未检查真实网卡、连接或服务重启。 |
+| 补充 checks.json | 就绪与偏好 21 次、脚本拒绝 24 次，另有 38 次补充调用。部分范围重叠，无独立漏洞计数含义。 |
+| display.json 与 reduced.json | 离屏像素、重绘边界和动画工作负载。用它们查回归，不用于推算实机前台 CPU、TUN 内存或网络可靠性。 |
+
+脚本样例保留为负向用例，不应进入任何 JavaScript 引擎。MRS 验收不执行实际二进制转换。请将生成的日志和诊断输出保留在本地。

@@ -1,0 +1,21 @@
+# 仅供 mihomo -t 离线校验，数据目录应已有 Country.mmdb 和 GeoSite.dat。
+mode: rule
+allow-lan: false
+tun:
+  enable: false
+dns:
+  enable: false
+
+geodata-mode: false
+geo-auto-update: false
+# 缺失或损坏时也不使用默认下载地址。
+geox-url:
+  mmdb: "offline:///Country.mmdb"
+  geosite: "offline:///GeoSite.dat"
+  geoip: "offline:///GeoIP.dat"
+  asn: "offline:///ASN.mmdb"
+
+rules:
+  - GEOSITE,cn,DIRECT
+  - GEOIP,CN,DIRECT,no-resolve
+  - MATCH,REJECT

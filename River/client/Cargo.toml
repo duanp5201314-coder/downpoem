@@ -1,0 +1,43 @@
+[package]
+name = "river"
+version = "0.1.7"
+edition = "2021"
+description = "Native Windows client for Mihomo"
+build = "build.rs"
+default-run = "river"
+
+[features]
+preview = ["dep:image"]
+
+[dependencies]
+base64 = "0.22"
+url = "=2.5.9"
+percent-encoding = "2.3"
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+egui = { version = "0.31.1", default-features = false, features = ["default_fonts"] }
+egui-winit = { version = "0.31.1", default-features = false, features = ["clipboard", "links"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+raw-window-handle = "0.6"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls", "gzip"] }
+tray-icon = { version = "=0.21.3", default-features = false }
+winreg = { version = "0.55", features = ["transactions"] }
+memmap2 = "0.9"
+windows-sys = { version = "0.59", features = ["Win32_Devices_DeviceAndDriverInstallation","Win32_System_LibraryLoader","Win32_System_IO","Win32_System_Pipes","Win32_System_Services","Win32_Security_Authorization","Win32_Foundation","Win32_System_JobObjects","Win32_System_Threading","Win32_Security","Win32_Security_Cryptography","Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis","Win32_Networking_WinSock","Win32_Networking_WinInet","Win32_UI_WindowsAndMessaging","Win32_System_Memory","Win32_System_SystemInformation","Win32_System_ProcessStatus","Win32_System_WindowsProgramming","Win32_Storage_FileSystem","Win32_UI_Controls_Dialogs","Win32_Graphics_Gdi","Win32_UI_Shell"] }
+
+[build-dependencies]
+winres = "0.1"
+
+[profile.release]
+strip = true
+opt-level = 2
+codegen-units = 16
+
+# Dedicated SCM image, without desktop initialization or an installer.
+[[bin]]
+name = "river-tun"
+path = "src/service_main.rs"
+

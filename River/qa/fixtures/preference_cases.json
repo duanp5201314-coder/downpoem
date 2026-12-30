@@ -1,0 +1,9 @@
+[
+  ["riverSortOnly", "default_by_latency: true\n", 3],
+  ["riverSortSpelling", "defaultByLatency: true\n", 3],
+  ["riverSortSystem", "theme_mode: system\ndefault_by_latency: true\n", 0, true, false],
+  ["riverSortIgnored", "theme_mode: dark\nverge_mixed_port: 1024\ndefault_by_latency: [true, false]\n", 0, true, true],
+  ["riverSortNested", "default_by_latency: {theme_mode: light, verge_mixed_port: 1024}\n", 3],
+  ["riverSortLow", "theme_mode: light\nverge_mixed_port: 1023\ndefault_by_latency: true\n", 2],
+  ["riverSortBadTheme", "theme_mode: 'system '\ndefault_by_latency: true\n", 2]
+]

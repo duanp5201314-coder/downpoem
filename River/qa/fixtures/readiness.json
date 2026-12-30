@@ -1,0 +1,102 @@
+{
+  "description": "仅合成明文。每个用例的 profiles 分别装入 library 和 backup 模板，再由已有隔离验证器封装到独立路径。两条命令共用 code 与 contains。额外字段按命令名区分。",
+  "library": {
+    "selected": 1,
+    "port": 17890,
+    "exe": "C:\\Synthetic\\runtime\\mihomo.exe",
+    "use_bundle": true,
+    "dark": false,
+    "hide_on_close": true,
+    "follow_system": false
+  },
+  "backup": {"format": "river/profiles/v1"},
+  "forbidden_output": ["PRIVATE-", "demo.invalid", "Synthetic", "TOKEN-SYNTH"],
+  "cases": [
+    {
+      "id": "dormant_original",
+      "code": 0,
+      "profiles": [
+        {
+          "name": "PRIVATE-item", "url": null, "updated": 1,
+          "yaml": "rule-providers:\n  PRIVATE-a: {type: http, url: 'https://demo.invalid/one?token=TOKEN-SYNTH', behavior: domain}\n  PRIVATE-b: {type: http, url: 'https://demo.invalid/two', behavior: domain}\nrules: ['MATCH,DIRECT']\n",
+          "enhancement": {"merge": "rule-providers: null", "rendered": "rules: ['MATCH,DIRECT']\n"},
+          "schedule": {"minutes": 0, "pending": "rules: ['MATCH,REJECT']\n"}
+        },
+        {"name": "PRIVATE-item", "url": null, "updated": 2, "yaml": "rules: ['MATCH,DIRECT']\n"}
+      ],
+      "contains": ["远程提供者 0", "TUN 格式通过 2", "有 1 份配置的生效内容已无远程提供者", "有 1 份配置与前项重名"],
+      "library_contains": ["待审更新 1 份", "已启用定时 0"],
+      "backup_excludes": ["待审更新"]
+    },
+    {
+      "id": "same_names_mrs",
+      "code": 3,
+      "profiles": [
+        {
+          "name": "PRIVATE-remotes", "url": null, "updated": 1,
+          "yaml": "proxy-providers:\n  PRIVATE-dup: {type: http, url: '  HTTP://demo.invalid/nodes'}\nproxy-groups:\n  - {name: Pick, type: select, use: [PRIVATE-dup]}\nrule-providers:\n  PRIVATE-dup: {type: http, url: 'https://demo.invalid/no-extension', behavior: domain, format: mrs}\n  PRIVATE-bad: {type: http, url: 'https://demo.invalid/c', behavior: classical, format: mrs}\n  PRIVATE-yaml: {type: http, url: 'http://demo.invalid/y.mrs', behavior: domain, format: yaml}\nrules: ['RULE-SET,PRIVATE-dup,DIRECT', 'MATCH,Pick']\n"
+        }
+      ],
+      "contains": ["远程提供者 4", "远程节点提供者 1 项", "远程规则提供者 3 项", "明文 HTTP 2 项", "声明 MRS 2 项", "有 1 项规则的类型不支持直接匹配 MRS 文件"]
+    },
+    {
+      "id": "loop_pair",
+      "code": 0,
+      "profiles": [
+        {
+          "name": "PRIVATE-pair", "url": null, "updated": 1,
+          "yaml": "rules: ['SUB-RULE,(NETWORK,TCP),aa', 'MATCH,DIRECT']\nsub-rules:\n  aa: ['SUB-RULE,(NETWORK,TCP),bb', 'MATCH,DIRECT']\n  bb: ['SUB-RULE,(NETWORK,UDP),aa', 'MATCH,DIRECT']\n"
+        }
+      ],
+      "contains": ["有 1 份配置的 SUB-RULE 存在潜在循环", "TUN 格式通过 1", "即使返回 0"]
+    },
+    {
+      "id": "self_in_overrides",
+      "code": 0,
+      "profiles": [
+        {
+          "name": "PRIVATE-self", "url": null, "updated": 1,
+          "overrides": ["SUB-RULE,(NETWORK,TCP),aa"],
+          "yaml": "rules: ['MATCH,DIRECT']\nsub-rules:\n  aa: ['SUB-RULE,(NETWORK,TCP),aa', 'MATCH,DIRECT']\n"
+        }
+      ],
+      "contains": ["有 1 份配置的 SUB-RULE 存在潜在循环"]
+    },
+    {
+      "id": "orphan_shared",
+      "code": 0,
+      "profiles": [
+        {
+          "name": "PRIVATE-acyclic", "url": null, "updated": 1,
+          "yaml": "rules: ['SUB-RULE,(NETWORK,TCP),aa', 'SUB-RULE,(NETWORK,UDP),bb', 'DOMAIN-REGEX,sub-rule,DIRECT', 'MATCH,DIRECT']\nsub-rules:\n  aa: ['SUB-RULE,(NETWORK,TCP),shared', 'MATCH,DIRECT']\n  bb: ['SUB-RULE,(NETWORK,UDP),shared', 'MATCH,DIRECT']\n  shared: ['MATCH,DIRECT']\n  unused: ['SUB-RULE,(NETWORK,TCP),unused', 'MATCH,DIRECT']\n"
+        }
+      ],
+      "contains": ["TUN 格式通过 1"],
+      "excludes": ["潜在循环", "引用或规则结构异常"]
+    },
+    {
+      "id": "mixed_broken_and_loop",
+      "code": 3,
+      "profiles": [
+        {
+          "name": "PRIVATE-mixed", "url": null, "updated": 1,
+          "yaml": "rules: ['RULE-SET,PRIVATE-missing,DIRECT', 'SUB-RULE,(NETWORK,TCP),aa', 'MATCH,DIRECT']\nsub-rules:\n  aa: ['SUB-RULE,(NETWORK,TCP),aa', 'MATCH,DIRECT']\n"
+        }
+      ],
+      "contains": ["有 1 份配置的引用或规则结构异常", "有 1 份配置的 SUB-RULE 存在潜在循环", "TUN 格式通过 0"],
+      "excludes": ["另有 1 份配置未通过服务格式校验"]
+    },
+    {
+      "id": "service_only",
+      "code": 3,
+      "profiles": [
+        {
+          "name": "PRIVATE-host", "url": null, "updated": 1,
+          "yaml": "hosts: {script: '127.0.0.1'}\nrules: ['MATCH,DIRECT']\n"
+        }
+      ],
+      "contains": ["另有 1 份配置未通过服务格式校验", "远程提供者 0"],
+      "excludes": ["引用或规则结构异常"]
+    }
+  ]
+}
