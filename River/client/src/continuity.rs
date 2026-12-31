@@ -69,20 +69,26 @@ struct Boot {
     silent: bool,
     uri: bool,
     resume: bool,
+    // Only a fresh, opted-in owner may send this to its own desktop. Don't
+    // send extra fields to other builds during seamless handover or recovery.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    login_tun: bool,
 }
 impl Boot {
     fn initial(lock: &File, after_update: bool, silent: bool, uri: bool) -> Self {
         Self { protocol: PROTOCOL, pid:std::process::id(), lock:lock.as_raw_handle() as usize,
-            after_update, silent, uri, resume:false }
+            after_update, silent, uri, resume:false, login_tun:false }
     }
     fn next(&self) -> Self {
-        Self { after_update:true, silent:false, uri:false, resume:true, ..*self }
+        Self { after_update:true, silent:false, uri:false, resume:true, login_tun:false, ..*self }
     }
 }
 
 #[cfg(not(feature="preview"))]
 pub(crate) fn start(dir: PathBuf, lock: File, instance: crate::platform::Instance, updated: bool, silent: bool, uri: bool) -> Result<(),String> {
-    let boot = Boot::initial(&lock, updated, silent, uri);
+    let mut boot = Boot::initial(&lock, updated, silent, uri);
+    boot.login_tun = !updated && !silent && !uri
+        && crate::login_tun::requested(std::env::args_os().skip(1));
     let outcome = owner::run(dir,boot);
     // Both locks survive until the network worker has completed cleanup.
     drop(lock);

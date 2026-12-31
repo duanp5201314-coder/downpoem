@@ -464,14 +464,19 @@ pub fn autostart_command(exe: &Path, silent: bool) -> String {
     }
 }
 
-fn autostart_exe_from_value(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix('"') {
-        if let Some((path, _)) = rest.split_once('"') {
-            return path;
-        }
+pub(crate) fn matches_launch(exe: &Path, raw: &str, tun: bool) -> bool {
+    if tun {
+        raw.eq_ignore_ascii_case(&login_tun_command(exe))
+    } else {
+        [false, true].iter().any(|&silent| raw.eq_ignore_ascii_case(&autostart_command(exe, silent)))
     }
-    trimmed.strip_suffix(" --silent").unwrap_or(trimmed).trim()
+}
+
+pub(crate) fn validate_launch(cmd: &str) -> Result<()> {
+    if cmd.encode_utf16().count() > 260 {
+        return Err("启动命令过长，请将 River 解压到路径较短的目录再设置开机启动。".into());
+    }
+    Ok(())
 }
 
 pub fn autostart_enabled() -> bool {
@@ -487,16 +492,54 @@ pub fn autostart_enabled() -> bool {
     let Ok(value) = key.get_value::<String, _>(AUTOSTART_VALUE) else {
         return false;
     };
-    autostart_exe_from_value(&value).eq_ignore_ascii_case(&exe.to_string_lossy())
+    matches_launch(&exe, &value, false) || matches_launch(&exe, &value, true)
 }
 
-pub fn set_autostart(enabled: bool, silent: bool) -> Result<()> {
+pub(crate) fn login_tun_command(exe: &Path) -> String {
+    format!("{} {}", autostart_command(exe, false), crate::login_tun::FLAG)
+}
+
+pub(crate) fn login_tun_enabled() -> bool {
+    if cfg!(feature = "preview") { return false; }
+    let Ok(exe) = std::env::current_exe() else { return false; };
+    let Ok(key) = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(AUTOSTART_KEY, KEY_QUERY_VALUE) else { return false; };
+    key.get_value::<String,_>(AUTOSTART_VALUE)
+        .is_ok_and(|s| matches_launch(&exe, &s, true))
+}
+
+pub(crate) fn set_login_tun(enable: bool, silent: bool) -> Result<()> {
+    if cfg!(feature = "preview") { return Err(String::from("预览版不能修改自启动")); }
+    let exe = std::env::current_exe().map_err(|_| String::from("无法定位 River"))?;
+    let key = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(AUTOSTART_KEY, KEY_QUERY_VALUE | KEY_SET_VALUE)
+        .map_err(|_| String::from("无法访问当前用户启动项"))?;
+    let existing = key.get_value::<String,_>(AUTOSTART_VALUE)
+        .map_err(|_| String::from("原启动项已改变，请检查开机设置"))?;
+    let expected = matches_launch(&exe, &existing, !enable);
+    if !expected { return Err(String::from("启动项已改变，已保留原设置")); }
+    let cmd = if enable { login_tun_command(&exe) } else { autostart_command(&exe, silent) };
+    validate_launch(&cmd)?;
+    key.set_value(AUTOSTART_VALUE, &cmd).map_err(|_| String::from("无法保存启动项"))?;
+    Ok(())
+}
+
+pub fn set_autostart(enabled: bool, silent: bool, expected_tun: Option<bool>) -> Result<()> {
     if cfg!(feature = "preview") {
         return Ok(());
     }
     let key = RegKey::predef(HKEY_CURRENT_USER)
-        .open_subkey_with_flags(AUTOSTART_KEY, KEY_SET_VALUE)
+        .open_subkey_with_flags(AUTOSTART_KEY, KEY_QUERY_VALUE | KEY_SET_VALUE)
         .map_err(|_| "无法访问当前用户开机启动项注册表")?;
+    let exe = std::env::current_exe().map_err(|_| "无法定位当前程序路径")?;
+    // Only an explicit opt-in can redirect an older installation's entry.
+    if let Some(tun) = expected_tun {
+        let current = key.get_value::<String,_>(AUTOSTART_VALUE)
+            .map_err(|_| "启动项已改变，请检查开机设置")?;
+        if !matches_launch(&exe, &current, tun) { return Err("启动项已改变，已保留原设置".into()); }
+    } else if !enabled {
+        return Err("请先确认当前启动项".into());
+    }
     if !enabled {
         match key.delete_value(AUTOSTART_VALUE) {
             Ok(()) => return Ok(()),
@@ -504,12 +547,12 @@ pub fn set_autostart(enabled: bool, silent: bool) -> Result<()> {
             Err(_) => return Err("无法移除开机启动项".into()),
         }
     }
-    let exe = std::env::current_exe().map_err(|_| "无法定位当前程序路径")?;
     let exe_str = exe.to_string_lossy();
     if exe_str.is_empty() || exe_str.contains('"') || exe_str.chars().any(char::is_control) {
         return Err("当前程序路径不支持设置为开机启动".into());
     }
     let cmd = autostart_command(&exe, silent);
+    validate_launch(&cmd)?;
     key.set_value(AUTOSTART_VALUE, &cmd)
         .map_err(|_| "无法写入开机启动项".into())
 }

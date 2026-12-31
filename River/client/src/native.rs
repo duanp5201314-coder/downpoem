@@ -601,6 +601,7 @@ impl Shell<'_> {
         }
         view.sync_minimized(self.app);
         self.app.drain();
+        self.app.poll_login_tun();
         self.app.schedule_tick();
     }
 }

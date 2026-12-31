@@ -44,6 +44,15 @@ impl River {
         let p = self.p;
         ScrollArea::vertical().id_salt("overview").show(ui, |ui| {
             self.release_panel(ui, false);
+            if let Some(wait) = self.login_wait.as_ref() {
+                let status = wait.status();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(status);
+                    if ui.button("取消本次等待").clicked() {
+                        self.cancel_login_wait();
+                    }
+                });
+            }
             let width = ui.available_width();
             card(p).show(ui, |ui| {
                 ui.set_min_width((width - 42.).max(200.));
@@ -117,6 +126,7 @@ impl River {
                                 )
                                 .clicked()
                             {
+                                self.cancel_login_wait();
                                 if self.tun {
                                     self.tun = false;
                                 } else {
@@ -1482,6 +1492,17 @@ impl River {
                     p,
                     "仅写入当前 Windows 用户的登录启动项（HKCU\\...\\Run），无需管理员权限。",
                 );
+                if self.autostart {
+                    ui.horizontal(|ui| {
+                        ui.label("联网后自动开启 TUN");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if switch(ui, p, self.login_tun_enabled).clicked() {
+                                self.toggle_login_tun();
+                            }
+                        });
+                    });
+                    dim(ui, p, "登录后等 Windows 报告互联网稳定，再用所选配置尝试一次。需已授权的 RiverTun，会接管路由和 DNS。手动打开不触发。");
+                }
                 ui.horizontal(|ui| {
                     ui.label("启动时静默收至托盘");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1508,7 +1529,11 @@ impl River {
                 dim(
                     ui,
                     p,
-                    "仅在已选用有效配置时自动启动普通代理，不会自动拉起 TUN 服务。",
+                    if self.login_tun_enabled {
+                        "登录自动 TUN 优先，普通代理仅在手动打开时按此设置启动。"
+                    } else {
+                        "仅在已选用有效配置时自动启动普通代理，不会自动拉起 TUN 服务。"
+                    },
                 );
                 {
                     use crate::platform::SchemeState::*;

@@ -190,6 +190,8 @@ pub struct River {
     pub groups: Vec<Group>,
     tray_groups: Vec<Group>,
     pub(crate) autostart: bool,
+    pub(crate) login_tun_enabled: bool,
+    pub(crate) login_wait: Option<crate::login_tun::Wait>,
     pub(crate) clash_scheme: platform::SchemeState,
     deferred_uri: bool,
     pub(crate) hotkey_statuses: Vec<HotkeyStatus>,
@@ -274,6 +276,7 @@ impl River {
             clash_scheme,
             hotkey_statuses,
         );
+        app.login_tun_enabled = autostart && platform::login_tun_enabled();
         app.sync_proxy_policy(false);
         app.sync_tray();
         app
@@ -316,6 +319,8 @@ impl River {
         let by_latency = lib.default_by_latency;
         Self {
             updates: Default::default(),
+            login_tun_enabled: false,
+            login_wait: None,
             dir,
             lib,
             page: Page::Home,
@@ -767,6 +772,7 @@ impl River {
         if slot > self.lib.profiles.len() || self.lib.selected == slot {
             return;
         }
+        self.cancel_login_wait();
         if self.change(|l| l.selected = slot) && self.can_hot_reload() {
             self.reload_current();
         }
@@ -781,6 +787,267 @@ impl River {
             self.lib.auto_close_connections,
         ));
     }
+    pub(crate) fn toggle_login_tun(&mut self) {
+        let next = !self.login_tun_enabled;
+        if !self.autostart || self.worker.link_lost() { return; }
+        match platform::set_login_tun(next, self.lib.silent_start) {
+            Ok(()) => {
+                self.login_tun_enabled = next;
+                self.login_wait = None;
+                self.note(if next { "将在下次登录联网后尝试一次 TUN" }
+                          else { "已关闭登录自动 TUN，当前连接不变" }, false);
+            }
+            Err(e) => self.note(e, true),
+        }
+    }
+
+    pub(crate) fn cancel_login_wait(&mut self) {
+        if self.login_wait.take().is_some() {
+            self.note("已取消本次 TUN 等待", false);
+        }
+    }
+
+    pub(crate) fn arm_login_tun(&mut self, now: Instant) {
+        if !self.autostart || !self.login_tun_enabled || self.worker.link_lost()
+            || self.running || self.busy || self.tun { return; }
+        let Some(profile) = self.lib.selected_profile() else {
+            self.note("未选中配置，已跳过登录自动 TUN。", true);
+            return;
+        };
+        if profile.enhancement.has_script() {
+            self.note(crate::enhance::SCRIPT_DISABLED, true);
+            return;
+        }
+        if !crate::bundle::bundled(&self.lib.exe) {
+            self.note("登录自动 TUN 已跳过，请先恢复随附内核。", true);
+            return;
+        }
+        self.login_wait = Some(crate::login_tun::Wait::new(
+            self.lib.selected, self.library_revision, now
+        ));
+    }
+
+    // Called after processing pending user/tray actions, from both pumps.
+    // Consume the one-shot before starting. No automatic fallback or retry.
+    pub(crate) fn poll_login_tun(&mut self) -> u32 {
+        if let Some(wait) = &mut self.login_wait {
+            if wait.needs_watch() && wait.begin(self.wake.clone()).is_err() {
+                self.login_wait = None;
+                self.note("无法启动只读网卡检查，未请求服务。", true);
+                self.wake.request_repaint();
+                return u32::MAX;
+            }
+        }
+        self.poll_login_with(Instant::now(), crate::login_tun::internet,
+            platform::login_tun_enabled, crate::tunnel::guard::check_meta)
+    }
+
+    fn poll_login_with(&mut self, now: Instant, online: impl FnOnce() -> Option<bool>,
+        registered: impl FnOnce() -> bool, check_meta: impl FnOnce() -> anyhow::Result<()>) -> u32 {
+        let Some(wait) = self.login_wait.as_ref() else { return u32::MAX; };
+        let manual = wait.manual;
+        if self.worker.link_lost() || self.running || self.tun != manual
+            || (!manual && (!self.autostart || !self.login_tun_enabled))
+            || self.has_uncommitted_edits() || self.lib.selected != wait.selected
+            || self.library_revision != wait.revision || self.importing || self.editor.is_some()
+            || self.pending_prefs.is_some() || self.dialog.is_some()
+            || self.proxy != ProxyState::Off || self.updates.was_interrupted()
+        {
+            self.cancel_login_wait();
+            self.wake.request_repaint();
+            return u32::MAX;
+        }
+        let wait = self.login_wait.as_mut().unwrap();
+        let released = match wait.released() {
+            Ok(done) => done,
+            Err(error) => {
+                self.login_wait = None;
+                self.handle(Event::StartFailed(true, error.to_string()));
+                self.wake.request_repaint();
+                return u32::MAX;
+            }
+        };
+        if wait.notice_changed() { self.wake.request_repaint(); }
+        let stable = manual || wait.ready_for_start(now, released, || if self.busy { Some(false) } else { online() });
+        if wait.failed() {
+            self.login_wait = None;
+            self.note("无法读取 Windows 互联网状态，已取消本次自动 TUN。可在首页手动开启。", true);
+            self.wake.request_repaint();
+            return u32::MAX;
+        }
+        if self.busy || !stable || !released {
+            return if wait.needs_watch() { 1 } else { wait.wait_ms(now) };
+        }
+        self.login_wait = None;
+        if !manual && !registered() {
+            self.login_tun_enabled = false;
+            self.note("启动项已变更，已跳过登录自动 TUN。", true);
+            self.wake.request_repaint();
+            return u32::MAX;
+        }
+        self.select_tun();
+        self.start_checked(check_meta);
+        self.sync_tray();
+        self.wake.request_repaint();
+        u32::MAX
+    }
+
+    #[cfg(not(feature = "preview"))]
+    pub(crate) fn check_login_tun() -> anyhow::Result<()> {
+        use anyhow::ensure;
+        let t = Instant::now();
+        let at = |s| t + std::time::Duration::from_secs(s);
+        let (mut view, rx) = Self::offline_display(&Context::default());
+        view.lib.exe = crate::bundle::core();
+        view.autostart = true;
+        view.login_tun_enabled = true;
+        view.arm_login_tun(t);
+        ensure!(view.login_wait.is_none()); // no profile
+        let mut profile = crate::profiles::import(
+            "offline".into(), crate::profiles::Source::Text(crate::profiles::DIRECT.into()))?;
+        profile.enhancement.script = "inert marker".into();
+        view.lib.profiles.push(profile);
+        view.lib.selected = 1;
+        view.arm_login_tun(t);
+        ensure!(view.login_wait.is_none());
+        view.lib.profiles[0].enhancement.script.clear();
+        view.lib.exe = std::env::current_exe()?;
+        view.arm_login_tun(t);
+        ensure!(view.login_wait.is_none());
+        view.lib.exe = crate::bundle::core();
+        let no = || panic!("unexpected service preflight");
+        for which in 0..10 {
+            view.arm_login_tun(t);
+            ensure!(view.login_wait.is_some());
+            match which {
+                0 => view.cancel_login_wait(),
+                1 => view.library_revision += 1,
+                2 => view.lib.selected = 0,
+                3 => view.running = true,
+                4 => view.importing = true,
+                5 => view.proxy = ProxyState::RestorePending,
+                6 => view.autostart = false,
+                7 => view.port.clear(),
+                8 => view.bypass_draft.push('x'),
+                _ => view.rule_text.push('x'),
+            }
+            ensure!(view.poll_login_with(at(2), || panic!("cancelled"), || false, no) == u32::MAX);
+            ensure!(view.login_wait.is_none());
+            view.autostart = true;
+            view.lib.selected = 1;
+            view.running = false;
+            view.importing = false;
+            view.proxy = ProxyState::Off;
+            view.port = view.lib.port.to_string();
+            view.bypass_draft = view.lib.custom_bypass.clone();
+            view.rule_text.clear();
+        }
+        view.arm_login_tun(t);
+        for k in 1..=15 {
+            view.poll_login_with(at(2*k), || None, || panic!("no network hint"), no);
+            ensure!(view.login_wait.is_some() == (k < 15));
+        }
+        ensure!(!view.tun && rx.try_recv().is_err());
+        view.arm_login_tun(t);
+        ensure!(view.schedule_tick() == u32::MAX);
+        view.dispatch_tray(TrayAction::ToggleTun);
+        ensure!(view.login_wait.is_none() && view.tun && rx.try_recv().is_err());
+        view.tun = false;
+        // Feed the exact desktop poller a delayed read-only result without
+        // touching the system service, adapter, registry or the network.
+        for mode in 0..7 {
+            view.arm_login_tun(t);
+            ensure!(!view.login_wait.as_ref().unwrap().needs_watch());
+            view.poll_login_with(at(2), || Some(true), || panic!(), no);
+            ensure!(view.login_wait.as_ref().unwrap().needs_watch());
+            let (tx, gate) = view.login_wait.as_mut().unwrap().simulate();
+            for n in [4,6,8,10,12,14] {
+                view.poll_login_with(at(n), || Some(true), || panic!(), no);
+                ensure!(view.login_wait.is_some() && !view.busy && !view.tun && rx.try_recv().is_err());
+            }
+            match mode {
+                0 => view.cancel_login_wait(),
+                1 => view.library_revision += 1,
+                2 => view.port.clear(),
+                3 => tx.send(crate::tunnel::guard::ensure_meta_free(true)).unwrap(),
+                4 => drop(tx),
+                _ => tx.send(Ok(())).unwrap(),
+            }
+            view.poll_login_with(at(15), || Some(mode != 6), || true, || Ok(()));
+            if mode == 6 {
+                ensure!(view.login_wait.is_some() && !view.busy && rx.try_recv().is_err());
+                for n in [17,19,21,23] {
+                    view.poll_login_with(at(n), || Some(true), || panic!(), no);
+                    ensure!(rx.try_recv().is_err());
+                }
+                view.cancel_login_wait();
+            }
+            ensure!(gate.closed() && view.login_wait.is_none());
+            if mode == 5 {
+                ensure!(matches!(rx.try_recv(), Ok(Command::Start { tun: true, slot: 1, .. })));
+                view.busy = false;
+                view.tun = false;
+            }
+            ensure!(!view.busy && !view.tun && rx.try_recv().is_err());
+            view.port = view.lib.port.to_string();
+        }
+        // Missing service in the early watch must retain the same guidance
+        // as a missing service at the final submission gate.
+        view.arm_login_tun(t);
+        let (tx, gate) = view.login_wait.as_mut().unwrap().simulate();
+        tx.send(Err(anyhow::anyhow!(crate::tunnel::SERVICE_REQUIRED))).unwrap();
+        view.poll_login_with(at(2), || panic!(), || panic!(), no);
+        ensure!(gate.closed() && !view.busy && !view.tun && rx.try_recv().is_err());
+        ensure!(view.last_tun_issue.is_some_and(|s| s.contains("已授权")));
+        view.tun = true;
+        view.autostart = false;
+        for cancel in [true, false] {
+            view.start_desktop();
+            let (tx, gate) = view.login_wait.as_mut().unwrap().simulate();
+            view.poll_login_with(at(2), || panic!(), || panic!(), no);
+            ensure!(!view.busy && rx.try_recv().is_err());
+            if cancel {
+                view.start_desktop();
+                ensure!(tx.send(Ok(())).is_err());
+            } else {
+                tx.send(Ok(())).unwrap();
+                view.poll_login_with(at(3), || panic!(), || panic!(), || Ok(()));
+                ensure!(matches!(rx.try_recv(), Ok(Command::Start { tun: true, slot: 1, .. })));
+                view.busy = false;
+            }
+            ensure!(gate.closed() && view.login_wait.is_none() && rx.try_recv().is_err());
+        }
+        view.tun = false;
+        view.autostart = true;
+        for scenario in 0..3 {
+            view.arm_login_tun(t);
+            ensure!(view.login_wait.is_some());
+            view.login_wait.as_mut().unwrap().simulate().0.send(Ok(())).unwrap();
+            for n in [2,4,6,8,10,12,14,16] {
+                view.busy = n == 8;
+                ensure!(view.poll_login_with(at(n), || Some(n != 4), || panic!("too early"), no) < u32::MAX);
+                ensure!(rx.try_recv().is_err());
+            }
+            view.poll_login_with(at(18), || Some(true), || scenario != 0,
+                || crate::tunnel::guard::ensure_meta_free(scenario == 1));
+            ensure!(view.login_wait.is_none());
+            view.poll_login_with(at(50), || panic!("retried"), || false, no);
+            match scenario {
+                0 => {
+                    ensure!(!view.tun && !view.busy && !view.login_tun_enabled);
+                    view.login_tun_enabled = true;
+                }
+                1 => {
+                    ensure!(view.tun && !view.busy && view.last_tun_issue.is_some_and(|s| s.contains("Meta")));
+                    view.tun = false;
+                }
+                _ => ensure!(matches!(rx.try_recv(), Ok(Command::Start { tun: true, slot: 1, .. }))),
+            }
+            ensure!(rx.try_recv().is_err());
+        }
+        Ok(())
+    }
+
     pub(crate) fn auto_start_on_launch(&mut self) {
         if self.running || self.busy || self.tun || self.lib.selected == 0 {
             return;
@@ -806,9 +1073,11 @@ impl River {
     }
     pub(crate) fn toggle_autostart(&mut self) {
         let next = !self.autostart;
-        match platform::set_autostart(next, self.lib.silent_start) {
+        match platform::set_autostart(next, self.lib.silent_start, self.autostart.then_some(self.login_tun_enabled)) {
             Ok(()) => {
                 self.autostart = next;
+                self.login_tun_enabled = false;
+                self.login_wait = None;
                 self.note(
                     if next {
                         "已开启开机自动启动"
@@ -823,8 +1092,8 @@ impl River {
     }
     pub(crate) fn toggle_silent_start(&mut self) {
         let next = !self.lib.silent_start;
-        if self.change(|l| l.silent_start = next) && self.autostart {
-            if let Err(e) = platform::set_autostart(true, next) {
+        if self.change(|l| l.silent_start = next) && self.autostart && !self.login_tun_enabled {
+            if let Err(e) = platform::set_autostart(true, next, Some(false)) {
                 self.note(e, true);
             }
         }
@@ -879,7 +1148,7 @@ impl River {
                 if self.running {
                     self.command(Command::Stop);
                 } else {
-                    self.start();
+                    self.start_desktop();
                 }
             }
             TrayAction::RestartCore => self.restart_local(),
@@ -898,6 +1167,7 @@ impl River {
                 }
             }
             TrayAction::ToggleTun => {
+                self.cancel_login_wait();
                 if self.busy || self.importing || self.editor.is_some() {
                     return;
                 }
@@ -930,6 +1200,9 @@ impl River {
         }
     }
     pub fn command(&mut self, cmd: Command) {
+        if matches!(&cmd, Command::Start {..} | Command::Stop | Command::Proxy(_)) {
+            self.login_wait = None;
+        }
         if self.worker.link_lost() {
             self.busy = false;
             self.note(LINK_LOST, true);
@@ -965,7 +1238,38 @@ impl River {
     pub(crate) fn select_tun(&mut self) {
         self.tun = true;
     }
+    fn start_desktop(&mut self) {
+        if !self.tun || cfg!(feature = "preview") {
+            self.start();
+            return;
+        }
+        if self.login_wait.is_some() {
+            self.cancel_login_wait();
+            return;
+        }
+        if self.worker.link_lost() || self.busy || self.running || self.importing { return; }
+        if self.lib.selected_profile().is_some_and(|p| p.enhancement.has_script()) {
+            self.note(crate::enhance::SCRIPT_DISABLED, true);
+            return;
+        }
+        if !crate::bundle::bundled(&self.lib.exe) {
+            self.handle(Event::StartFailed(
+                true, "按需服务使用已授权的独立内核，请在设置中恢复随附内核".into(),
+            ));
+            return;
+        }
+        if self.has_uncommitted_edits() {
+            self.note("有未保存的设置或规则，请保存或撤销后再启动 TUN。", true);
+            return;
+        }
+        self.login_wait = Some(crate::login_tun::Wait::manual(
+            self.lib.selected, self.library_revision, Instant::now()
+        ));
+        self.wake.request_repaint();
+    }
+
     pub fn start(&mut self) {
+        self.login_wait = None;
         self.start_checked(crate::tunnel::guard::check_meta)
     }
     fn start_checked(&mut self, check_meta: impl FnOnce() -> anyhow::Result<()>) {
@@ -1194,6 +1498,11 @@ impl River {
         scripted.enhancement.rendered = Some(crate::profiles::DIRECT.into());
         view.lib.profiles.push(scripted);
         view.lib.selected = view.lib.profiles.len();
+        view.start_desktop();
+        ensure!(view.login_wait.is_none() && !view.busy && commands.try_recv().is_err());
+        ensure!(view.message.as_ref().is_some_and(|(m, error, _)| {
+            *error && m == crate::enhance::SCRIPT_DISABLED
+        }));
         view.start_checked(|| panic!("blocked profile must not probe a live adapter"));
         ensure!(!view.busy && commands.try_recv().is_err());
         ensure!(view.message.as_ref().is_some_and(|(m, error, _)| {
@@ -1499,7 +1808,7 @@ impl River {
                 if tun {
                     let issue = crate::tunnel::issue_summary(&message);
                     let hint = if issue.label == "TUN 未启动 · Meta 在用" {
-                        "Meta 正在使用，已保留现有连接。若只需普通代理，请在概览取消 TUN 选择，再点「启动内核」。"
+                        "Meta 正在使用，已保留现有连接。若只需普通代理，请确认概览里的 TUN 已关闭，再点「启动内核」。"
                     } else {
                         issue.hint
                     };
@@ -1929,6 +2238,7 @@ impl River {
                     (_, true) => "处理中…",
                     (true, false) if self.tun => "停止 TUN",
                     (true, false) => "停止内核",
+                    (false, false) if self.tun && self.login_wait.is_some() => "取消等待",
                     (false, false) if self.tun => "启动 TUN",
                     _ => "启动内核",
                 };
@@ -1942,7 +2252,7 @@ impl River {
                     if self.running {
                         self.command(Command::Stop)
                     } else {
-                        self.start()
+                        self.start_desktop()
                     }
                 }
                 if self.running
@@ -1989,7 +2299,7 @@ impl River {
                     }
                 } else if let Some((seconds, reason)) = self.worker.launch.release_progress() {
                     dim(ui, p, format!(
-                            "正在等 Windows 回收旧接口。{reason}。尚未请求服务，最多再等 {seconds} 秒，复核通过后继续。"
+                            "{reason}。尚未启动服务，释放后会立即复核。可取消本次启动（剩余上限 {seconds} 秒）。"
                     ));
                 } else {
                     dim(ui, p, "正在核对 TUN 服务和网卡。");
@@ -2172,7 +2482,6 @@ impl River {
         loop {
             self.drain();
             if self.worker.link_lost() { return Ok(true); }
-            let timeout = self.schedule_tick().min(self.updates.wait_ms());
             match self.action() {
                 Some(TrayAction::Exit) => return Ok(false),
                 Some(TrayAction::Show | TrayAction::ToggleWindow) => return Ok(true),
@@ -2183,6 +2492,9 @@ impl River {
                 }
                 None => {}
             }
+            // A cancellation releases the subscription scheduler in this very pass.
+            let login_timeout = self.poll_login_tun();
+            let timeout = self.schedule_tick().min(self.updates.wait_ms()).min(login_timeout);
             let dispatch = if timeout == u32::MAX {
                 instance.wait()
             } else {

@@ -63,6 +63,7 @@ mod settings_ui;
 mod signal;
 #[cfg(not(feature = "preview"))]
 mod trial;
+mod login_tun;
 mod tunnel;
 mod user_data;
 mod worker;
@@ -151,6 +152,7 @@ fn main() {
                 ("worker", worker::check_start_state),
                 ("session-end", platform::check_end_session),
                 ("display", app::River::check_start_state),
+                ("login-tun", login_tun::offline_check),
                 ("copy-shortcut", platform::check_copy_shortcut),
                 ("protocol-ownership", platform::check_clash_scheme_policy),
                 ("preview-redaction", engine::check_preview_redaction),
@@ -216,6 +218,7 @@ fn main() {
     if std::env::args_os().nth(1).is_some()
         && trial_key(std::env::args_os().skip(1)).is_none()
         && !silent_arg(std::env::args_os().skip(1))
+        && !login_tun::requested(std::env::args_os().skip(1))
         && !updated_launch()
         && clash_uri_arg(std::env::args_os().skip(1)).is_none()
     {
@@ -255,6 +258,10 @@ fn main() {
 fn run() -> Result<(), String> {
     #[cfg(not(feature = "preview"))]
     let normal = trial_key(std::env::args_os().skip(1)).is_none();
+    #[cfg(not(feature = "preview"))]
+    if login_tun::requested(std::env::args_os().skip(1)) && !platform::login_tun_enabled() {
+        return Err("登录自动 TUN 未在当前账户为此程序启用。".into());
+    }
     #[cfg(feature = "preview")]
     let normal = true;
     #[cfg(not(feature = "preview"))]

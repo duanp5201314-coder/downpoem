@@ -68,7 +68,14 @@ pub(super) fn check()->Result<()> {
     ensure!(recv(&mut &[1u8,2,0,0,0,1][..]).is_err());
     let path=std::env::current_exe()?;
     let file=File::open(&path)?;
-    let boot=Boot::initial(&file,false,false,false).next();
+    let mut first=Boot::initial(&file,false,false,false);
+    ensure!(!first.login_tun);
+    let old_wire=serde_json::to_vec(&first)?;
+    ensure!(!serde_json::from_slice::<Boot>(&old_wire)?.login_tun);
+    first.login_tun=true;
+    ensure!(serde_json::from_slice::<Boot>(&serde_json::to_vec(&first)?)?.login_tun);
+    let boot=first.next();
+    ensure!(!boot.login_tun && serde_json::to_value(&boot)?.get("login_tun").is_none());
     let limit=Duration::from_secs(4);
     run_session(&path,&file).context("owner session")?;
     unresponsive_owner(&path,&file).context("exit timeout")?;

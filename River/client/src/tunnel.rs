@@ -54,7 +54,7 @@ const LINK_NOT_CONFIRMED: &str =
     "旧服务未确认 River 网卡可用，也可能是内核提前退出。未自动重试，请在设置中检查 TUN 状态。";
 const AMBIGUOUS_START: &str =
     "旧服务未确认 TUN 就绪。网卡、端口或内核状态可能已变化，未自动重试。请在设置中检查 TUN 状态。";
-const SERVICE_REQUIRED: &str =
+pub(crate) const SERVICE_REQUIRED: &str =
     "未找到 RiverTun。便携版只能使用已授权的服务启动 TUN。普通代理可独立运行。";
 fn start_rejection(message: &str) -> &str {
     match message {

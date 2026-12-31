@@ -109,6 +109,7 @@ fn previous_bundle(path: &Path) -> bool {
             | "river-0.1.7-full.3-windows-x64"
             | "river-0.1.7-full.4-windows-x64"
             | "river-0.1.7-full.5-windows-x64"
+            | "river-0.1.7-full.6-windows-x64"
     ) {
         return true;
     }

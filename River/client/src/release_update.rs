@@ -17,8 +17,8 @@ use egui::{Context, Ui};
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::{sync::mpsc::{self, Receiver, TryRecvError}, time::{Duration, Instant}};
 
-pub(crate) const LABEL: &str = "River 0.1.7 Full.5";
-const CURRENT_TAG: &str = "river-v0.1.7-full.5";
+pub(crate) const LABEL: &str = "River 0.1.7 Full.6";
+const CURRENT_TAG: &str = "river-v0.1.7-full.6";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const RELEASES: &str = "https://github.com/duanp5201314-coder/downpoem/releases/latest";
 
@@ -80,9 +80,18 @@ impl River {
         self.updates.schedule(self.lib.check_river_updates, Duration::from_secs(8));
     }
 
+    pub(crate) fn has_uncommitted_edits(&self) -> bool {
+        self.port.parse::<u16>().ok() != Some(self.lib.port)
+            || self.latency_url_draft != self.lib.latency_url
+            || self.latency_timeout_draft != self.lib.effective_latency_timeout().to_string()
+            || self.bypass_draft != self.lib.custom_bypass || !self.rule_text.is_empty()
+    }
+
     fn release_block(&self) -> Option<&'static str> {
         if self.worker.link_lost() {
             Some("网络进程已失联，请重新打开 River 后再更新。")
+        } else if self.login_wait.is_some() {
+            Some("请先取消本次 TUN 等待，或等启动完成后再更新。")
         } else if self.proxy == ProxyState::RestorePending || (!self.running && self.proxy != ProxyState::Off) {
             Some("请先确认系统代理已恢复，再更新。")
         } else if self.running && self.worker.link.is_none() {
@@ -91,10 +100,7 @@ impl River {
             || self.pending_prefs.is_some() || self.web_checking || self.exit_ip_checking
             || self.unlock_checking || self.tun_log_loading {
             Some("请先完成当前操作或编辑，再更新。")
-        } else if self.port.parse::<u16>().ok() != Some(self.lib.port)
-            || self.latency_url_draft != self.lib.latency_url
-            || self.latency_timeout_draft != self.lib.effective_latency_timeout().to_string()
-            || self.bypass_draft != self.lib.custom_bypass || !self.rule_text.is_empty() {
+        } else if self.has_uncommitted_edits() {
             Some("还有未保存的设置或规则，请先保存或撤销。")
         } else {
             None
@@ -309,6 +315,12 @@ pub(crate) fn offline_check() -> Result<()> {
     ensure!(legacy == saved);
     ensure!(!view.updates.desktop && view.updates.wait_ms() == u32::MAX);
     ensure!(view.release_block().is_none());
+    view.login_tun_enabled = true;
+    ensure!(view.release_block().is_none());
+    view.login_wait = Some(crate::login_tun::Wait::new(1, 0, Instant::now()));
+    ensure!(view.release_block().is_some());
+    view.login_wait = None;
+    view.login_tun_enabled = false;
     view.running = true;
     ensure!(view.release_block().is_some());
     view.running = false;

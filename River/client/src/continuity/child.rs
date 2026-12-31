@@ -348,6 +348,8 @@ pub(crate) fn run()->Result<(),String> {
     app.enable_release_checks();
     if boot.resume {
         snapshot.attach(&mut app);
+    } else if boot.login_tun && !boot.after_update && !boot.uri && !boot.silent {
+        app.arm_login_tun(std::time::Instant::now());
     } else if app.lib.auto_start_core && !boot.after_update {
         app.auto_start_on_launch();
     }

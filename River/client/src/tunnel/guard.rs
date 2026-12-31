@@ -37,7 +37,7 @@ pub(super) const ACTIVE: &str = "同名 River 网卡仍处于连接状态。已�
 pub(super) const CHANGED: &str = "River 网卡身份与记录不符或已变化。已保留设备，请勿卸载网卡。";
 pub(super) const OTHER: &str = "发现同名 River 网卡，缺少可核对的记录。已保留设备，请勿卸载网卡。";
 pub(super) const BUSY: &str = "RiverTun 正在运行或启动中，已保留现有会话。";
-pub(super) const CHECK_FAILED: &str = "未能确认 River 网卡状态。";
+pub(crate) const CHECK_FAILED: &str = "未能确认 River 网卡状态。";
 pub(super) const CHECK_LATE: &str = "启动前最后一次核对超时。本轮未请求启动服务。";
 
 #[derive(Debug)]
@@ -492,6 +492,17 @@ fn service_window(
         }
         pause(delay);
     }
+}
+
+// A desktop-side, read-only early check. It cannot request a service start.
+// The owner will still independently check the current receipt, service and
+// network state immediately before issuing its one authorized start.
+pub(crate) fn watch_release(check: &LaunchCheck) -> Result<()> {
+    check.preflight(|| {
+        check_meta()?;
+        let svc = super::access::Sc::service(SERVICE_QUERY_STATUS)?.context(super::SERVICE_REQUIRED)?;
+        before_service_start(&svc, check)
+    })
 }
 
 pub(super) fn before_service_start(svc: &super::access::Sc, check: &LaunchCheck) -> Result<()> {
@@ -1203,6 +1214,33 @@ pub(crate) fn offline_check() -> Result<()> {
     );
     ensure!(outcome.is_ok() && replay.get() == 45_100);
     ensure!(lingering == State::Pending(Residue::RowOnly));
+    // Regression: 106 seconds remaining on a matching, down alias with
+    // PnP/connection residue, not the distinct IP-Helper-row-only case.
+    for conflict in [false, true] {
+        let ticks = Cell::new(0u64);
+        let saw_106 = Cell::new(false);
+        let gate = LaunchCheck::default();
+        let r = gate.preflight(|| service_window(
+            || Ok((conflict && ticks.get() >= 14_500, (SERVICE_STOPPED, 1066, 1109))),
+            || Ok(if ticks.get() < 14_500 { State::Pending(Residue::Alias) } else { State::Clear }),
+            || Duration::from_millis(ticks.get()),
+            |d| {
+                if ticks.get() == 14_000 {
+                    saw_106.set(gate.release_progress().is_some_and(|(seconds, reason)|
+                        seconds == 106 && reason.contains("旧接口及设备")));
+                }
+                ticks.set(ticks.get() + d.as_millis() as u64);
+            },
+            &gate,
+        ));
+        ensure!(saw_106.get());
+        if conflict {
+            ensure!(r.unwrap_err().to_string() == super::META_IN_USE && ticks.get() == 14_500);
+        } else {
+            r?;
+            ensure!(ticks.get() == 14_600);
+        }
+    }
     check_release_wait(lingering)?;
     // A fast restart can see STOPPED before Windows drops all adapter records.
     // 8988 ms is a measured stop. The 3200 ms release lag is a synthetic input.
