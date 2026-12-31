@@ -17,8 +17,8 @@ use egui::{Context, Ui};
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::{sync::mpsc::{self, Receiver, TryRecvError}, time::{Duration, Instant}};
 
-pub(crate) const LABEL: &str = "River 0.1.7 Full.6";
-const CURRENT_TAG: &str = "river-v0.1.7-full.6";
+pub(crate) const LABEL: &str = "River 0.1.7 Full.7";
+const CURRENT_TAG: &str = "river-v0.1.7-full.7";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const RELEASES: &str = "https://github.com/duanp5201314-coder/downpoem/releases/latest";
 

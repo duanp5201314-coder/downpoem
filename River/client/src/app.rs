@@ -868,7 +868,7 @@ impl River {
             }
         };
         if wait.notice_changed() { self.wake.request_repaint(); }
-        let stable = manual || wait.ready_for_start(now, released, || if self.busy { Some(false) } else { online() });
+        let stable = manual || wait.ready_for_start(now, || if self.busy { Some(false) } else { online() });
         if wait.failed() {
             self.login_wait = None;
             self.note("无法读取 Windows 互联网状态，已取消本次自动 TUN。可在首页手动开启。", true);
@@ -976,8 +976,9 @@ impl River {
             view.poll_login_with(at(15), || Some(mode != 6), || true, || Ok(()));
             if mode == 6 {
                 ensure!(view.login_wait.is_some() && !view.busy && rx.try_recv().is_err());
-                for n in [17,19,21,23] {
-                    view.poll_login_with(at(n), || Some(true), || panic!(), no);
+                for n in [17,19,21,23,25,27] {
+                    view.poll_login_with(at(n), || Some(true), || panic!("stale release"), no);
+                    ensure!(view.login_wait.as_ref().unwrap().needs_watch());
                     ensure!(rx.try_recv().is_err());
                 }
                 view.cancel_login_wait();
@@ -1022,10 +1023,14 @@ impl River {
         for scenario in 0..3 {
             view.arm_login_tun(t);
             ensure!(view.login_wait.is_some());
-            view.login_wait.as_mut().unwrap().simulate().0.send(Ok(())).unwrap();
             for n in [2,4,6,8,10,12,14,16] {
                 view.busy = n == 8;
                 ensure!(view.poll_login_with(at(n), || Some(n != 4), || panic!("too early"), no) < u32::MAX);
+                let w = view.login_wait.as_mut().unwrap();
+                ensure!(w.needs_watch() == matches!(n, 2 | 6 | 10));
+                if w.needs_watch() {
+                    w.simulate().0.send(Ok(())).unwrap();
+                }
                 ensure!(rx.try_recv().is_err());
             }
             view.poll_login_with(at(18), || Some(true), || scenario != 0,

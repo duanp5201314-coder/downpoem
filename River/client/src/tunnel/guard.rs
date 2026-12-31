@@ -358,6 +358,7 @@ fn start_window(
 ) -> Result<()> {
     // The offline simulator can model states with no prior SCM exit code.
     service_window(
+        Window::Watch,
         || read().map(|(meta, state)| (meta, (state, 0, 0))),
         adapter,
         elapsed,
@@ -371,9 +372,18 @@ fn release_error(status: (u32, u32, u32)) -> bool {
         && super::ServiceStage::decode(status.1, status.2) == Some(super::ServiceStage::Release)
 }
 
+// Only the cancellable, query-only desktop watch may wait for Windows to
+// retire an adapter. A Start command never buys another long wait.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Window {
+    Watch,
+    Final,
+}
+
 // The last SCM status is evidence for waiting only, never for ignoring a row.
 // One deadline from the first STOPPED observation, including all read costs.
 fn service_window(
+    window: Window,
     mut read: impl FnMut() -> Result<(bool, (u32, u32, u32))>,
     mut adapter: impl FnMut() -> Result<State>,
     elapsed: impl Fn() -> Duration,
@@ -400,6 +410,7 @@ fn service_window(
         ensure_meta_free(meta)?;
         match status.0 {
             SERVICE_STOP_PENDING => {
+                ensure!(window == Window::Watch, BUSY);
                 ensure!(idle_since.is_none(), "RiverTun 状态已变化，已取消启动。");
                 ensure!(
                     elapsed() < STOP_LIMIT,
@@ -412,7 +423,14 @@ fn service_window(
                     idle_since.is_some() || observed <= STOP_LIMIT,
                     "上次 RiverTun 仍在退出，本次没有启动。请稍后检查 TUN 状态。"
                 );
-                let since = *idle_since.get_or_insert(observed);
+                // The final check includes opening its snapshot, all probes
+                // and the terminal Meta/SCM read in a single short budget.
+                let since = if window == Window::Final {
+                    ensure!(observed <= PROBE_LIMIT, CHECK_LATE);
+                    Duration::ZERO
+                } else {
+                    *idle_since.get_or_insert(observed)
+                };
                 let initial = *initial_status.get_or_insert(status);
                 // Even two otherwise clean reads cannot span different
                 // service exit records, including before any residue is seen.
@@ -431,7 +449,8 @@ fn service_window(
                         saw_residue = true;
                         // The device can be gone before IP Helper retires its
                         // row, even on a clean SCM stop. Never start over it.
-                        if ((matches!(kind, Residue::RowOnly | Residue::Alias)
+                        if window == Window::Watch
+                            && ((matches!(kind, Residue::RowOnly | Residue::Alias)
                             && release_error(initial)) ||
                             (*kind == Residue::RowOnly && initial == (SERVICE_STOPPED, 0, 0)))
                             && waited <= RELEASE_LIMIT
@@ -445,7 +464,9 @@ fn service_window(
                 };
                 // The adapter clock starts once. Flapping or read errors cannot
                 // reset it, and a read error never counts as a clear sample.
-                let limit = if extended {
+                let limit = if window == Window::Final {
+                    PROBE_LIMIT
+                } else if extended {
                     LINGER_LIMIT
                 } else if saw_residue {
                     RELEASE_LIMIT
@@ -480,6 +501,7 @@ fn service_window(
                     let remaining = limit - waited;
                     let seconds = remaining.as_nanos().div_ceil(1_000_000_000) as u8;
                     progress.publish(seconds, sample.as_ref().ok().copied());
+                    delay = delay.min(remaining);
                     // Reduce idle probing. Always reserve a distinct second
                     // observation, including when a row clears near expiry.
                     if extended && !ok && waited >= RELEASE_LIMIT && remaining > SLOW_STEP + STEP {
@@ -501,13 +523,18 @@ pub(crate) fn watch_release(check: &LaunchCheck) -> Result<()> {
     check.preflight(|| {
         check_meta()?;
         let svc = super::access::Sc::service(SERVICE_QUERY_STATUS)?.context(super::SERVICE_REQUIRED)?;
-        before_service_start(&svc, check)
+        observe_service(&svc, check, Window::Watch)
     })
 }
 
 pub(super) fn before_service_start(svc: &super::access::Sc, check: &LaunchCheck) -> Result<()> {
+    observe_service(svc, check, Window::Final)
+}
+
+fn observe_service(svc: &super::access::Sc, check: &LaunchCheck, window: Window) -> Result<()> {
     let start = std::time::Instant::now();
     service_window(
+        window,
         || {
             check.checking()?;
             let meta = crate::engine::adapter_up("Meta")? == Some(true);
@@ -677,9 +704,63 @@ fn check_release_wait(row: State) -> Result<()> {
     let clock = Cell::new(0u64);
     let now = || Duration::from_millis(clock.get());
     let advance = |d: Duration| clock.set(clock.get() + d.as_millis() as u64);
+    // After the background watch, a returning alias cannot trap the
+    // foreground in another 120 s wait. No request on one clean sample,
+    // an overrun in the terminal query, a new owner or a cancellation.
+    for (until, end, success) in [(0, 100, true), (1_900, 2_000, true),
+                                  (2_000, 2_000, false), (14_500, 2_000, false)] {
+        clock.set(0);
+        let result = gate.preflight(|| service_window(
+            Window::Final,
+            || Ok((false, prior)),
+            || Ok(if clock.get() < until { State::Pending(Residue::Alias) } else { State::Clear }),
+            now,
+            |d| {
+                if let Some(sec) = gate.release_seconds() { assert!(sec <= 2); }
+                advance(d);
+            },
+            &gate,
+        ));
+        ensure!(result.is_ok() == success && clock.get() == end);
+        ensure!(!gate.waiting() && gate.release_progress().is_none());
+    }
+    for mode in 0..6 {
+        clock.set(0);
+        let reads = Cell::new(0);
+        let result = gate.preflight(|| service_window(
+            Window::Final,
+            || {
+                gate.checking()?;
+                reads.set(reads.get() + 1);
+                if mode == 0 { return Ok((false, (SERVICE_STOP_PENDING, 0, 0))); }
+                if mode == 1 { clock.set(2_001); }
+                if reads.get() == 3 {
+                    match mode {
+                        2 => clock.set(2_001),
+                        3 => return Ok((true, prior)),
+                        4 => return Ok((false, (SERVICE_STOPPED, 0, 0))),
+                        5 => ensure!(gate.cancel()),
+                        _ => unreachable!(),
+                    }
+                }
+                Ok((false, prior))
+            },
+            || Ok(State::Clear), now, advance, &gate,
+        )).unwrap_err();
+        ensure!(reads.get() == if mode < 2 { 1 } else { 3 });
+        if mode == 5 {
+            ensure!(result.is::<Cancelled>());
+        } else {
+            ensure!(result.to_string() == match mode {
+                0 => BUSY, 1 | 2 => CHECK_LATE, 3 => super::META_IN_USE, _ => EXIT_CHANGED,
+            });
+        }
+    }
+    clock.set(0);
     // A successful service exit does not authorize reusing a retiring alias.
     // It must clear twice even after the usual 12s and never imply a stale 1109.
     gate.preflight(|| service_window(
+        Window::Watch,
         || Ok((false, (SERVICE_STOPPED, 0, 0))),
         || Ok(if clock.get() < 13_000 { row } else { State::Clear }),
         now,
@@ -692,6 +773,7 @@ fn check_release_wait(row: State) -> Result<()> {
         clock.set(0);
         let changed = gate.preflight(|| {
             service_window(
+                Window::Watch,
                 || {
                     let status = if clock.get() == 100 { (SERVICE_STOPPED, 0, 0) } else { prior };
                     Ok((false, status))
@@ -713,6 +795,7 @@ fn check_release_wait(row: State) -> Result<()> {
         let status = Cell::new((false, prior));
         let result = gate.preflight(|| {
             service_window(
+                Window::Watch,
                 || Ok(status.get()),
                 || {
                     if clock.get() >= 100 {
@@ -734,6 +817,7 @@ fn check_release_wait(row: State) -> Result<()> {
         let reads = Cell::new(0);
         let result = gate.preflight(|| {
             service_window(
+                Window::Watch,
                 || {
                     reads.set(reads.get() + 1);
                     if reads.get() == 3 {
@@ -770,6 +854,7 @@ fn check_release_wait(row: State) -> Result<()> {
     let step = || clock.get() as usize / 100;
     gate.preflight(|| {
         service_window(
+            Window::Watch,
             || Ok((false, prior)),
             || samples[step()].0.context("private-marker"),
             now,
@@ -787,6 +872,7 @@ fn check_release_wait(row: State) -> Result<()> {
     clock.set(0);
     let unreadable = gate.preflight(|| {
         service_window(
+            Window::Watch,
             || Ok((false, prior)),
             || if clock.get() >= 15_000 { bail!("unreadable") } else { Ok(row) },
             now, advance, &gate,
@@ -810,7 +896,7 @@ fn check_release_wait(row: State) -> Result<()> {
     ] {
         clock.set(0);
         let result = gate.preflight(|| {
-            service_window(|| Ok((false, status)), || Ok(first), now, advance, &gate)
+            service_window(Window::Watch, || Ok((false, status)), || Ok(first), now, advance, &gate)
         });
         ensure!(result.is_ok() == success && clock.get() == end);
         ensure!(gate.release_seconds().is_none());
@@ -820,6 +906,7 @@ fn check_release_wait(row: State) -> Result<()> {
         let mut probes = 0;
         let r = gate.preflight(|| {
             service_window(
+                Window::Watch,
                 || Ok((false, prior)),
                 || {
                     probes += 1;
@@ -853,6 +940,7 @@ fn check_release_wait(row: State) -> Result<()> {
         clock.set(0);
         let error = gate.preflight(|| {
             service_window(
+                Window::Watch,
                 || Ok(if clock.get() < 30_000 { (false, prior) } else { (meta, status) }),
                 || Ok(if clock.get() < 30_000 { row } else { state }),
                 now, advance, &gate,
@@ -865,6 +953,7 @@ fn check_release_wait(row: State) -> Result<()> {
         let cancel = LaunchCheck::default();
         let r = cancel.preflight(|| {
             service_window(
+                Window::Watch,
                 || { cancel.checking()?; Ok((false, prior)) },
                 || Ok(row), now,
                 |d| {
@@ -888,6 +977,7 @@ fn check_release_wait(row: State) -> Result<()> {
         clock.set(0);
         let r = gate.preflight(|| {
             service_window(
+                Window::Watch,
                 || Ok((false, prior)),
                 || Ok(if clock.get() < 15_000 { row } else { last }),
                 now, advance, &gate,
@@ -908,6 +998,7 @@ fn check_release_wait(row: State) -> Result<()> {
     ].into_iter();
     gate.preflight(|| {
         service_window(
+            Window::Watch,
             || Ok((false, prior)),
             || if clock.get() < 45_000 { Ok(row) } else { tail.next().unwrap() },
             now, advance, &gate,
@@ -1206,6 +1297,7 @@ pub(crate) fn offline_check() -> Result<()> {
     let lingering = policy(g, Some(g), Some((g, false)), None, None, Pnp::Gone, true);
     let replay_gate = LaunchCheck::default();
     let outcome = service_window(
+        Window::Watch,
         || Ok((false, stopped)),
         || Ok(if replay.get() < 45_000 { lingering } else { State::Clear }),
         || Duration::from_millis(replay.get()),
@@ -1221,6 +1313,7 @@ pub(crate) fn offline_check() -> Result<()> {
         let saw_106 = Cell::new(false);
         let gate = LaunchCheck::default();
         let r = gate.preflight(|| service_window(
+            Window::Watch,
             || Ok((conflict && ticks.get() >= 14_500, (SERVICE_STOPPED, 1066, 1109))),
             || Ok(if ticks.get() < 14_500 { State::Pending(Residue::Alias) } else { State::Clear }),
             || Duration::from_millis(ticks.get()),

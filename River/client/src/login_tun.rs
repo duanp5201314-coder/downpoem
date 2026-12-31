@@ -101,7 +101,11 @@ impl Wait {
     pub(crate) fn released(&mut self) -> anyhow::Result<bool> {
         if let Some(w) = &self.watch {
             match w.result.try_recv() {
-                Ok(Ok(())) => { self.watch = None; self.released = true; }
+                Ok(Ok(())) => {
+                    self.watch = None;
+                    // Never bank a clean result delivered while offline.
+                    self.released = self.manual || self.since.is_some();
+                }
                 Ok(Err(e)) => return Err(e),
                 Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!(crate::tunnel::guard::CHECK_FAILED),
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -138,18 +142,26 @@ impl Wait {
         self.next.saturating_duration_since(now).as_millis().clamp(1, 2000) as u32
     }
 
-    pub(crate) fn ready_for_start(&mut self, now: Instant, released: bool, online: impl FnOnce() -> Option<bool>) -> bool {
+    fn interrupted(&mut self) {
+        self.since = None;
+        self.samples = 0;
+        self.released = false;
+        // An in-flight read-only check keeps its pinned identity and original
+        // deadline. A connectivity change must not restart an active wait.
+    }
+
+    pub(crate) fn ready_for_start(&mut self, now: Instant, online: impl FnOnce() -> Option<bool>) -> bool {
         // The watch can finish between ticks. Confirm connectivity again on
         // that edge, without counting an early read as another good sample.
-        if released && now < self.next && self.samples >= 5
+        if self.released && now < self.next && self.samples >= 5
             && self.since.is_some_and(|s| now.saturating_duration_since(s) >= STABLE)
         {
             if self.connected(online()) { return true; }
-            self.since = None;
+            self.interrupted();
             self.next = now + INTERVAL;
             return false;
         }
-        self.observe(now, online) && released
+        self.observe(now, online) && self.released
     }
 
     fn connected(&mut self, state: Option<bool>) -> bool {
@@ -163,9 +175,9 @@ impl Wait {
         if now < self.next { return false; }
         let gap = now.duration_since(self.next) + INTERVAL;
         self.next = now + INTERVAL;
-        if gap > MAX_GAP { self.since = None; }
+        if gap > MAX_GAP { self.interrupted(); }
         if !self.connected(online()) {
-            self.since = None;
+            self.interrupted();
             return false;
         }
         self.samples = if self.since.is_some() { self.samples.saturating_add(1) } else { 1 };
@@ -232,16 +244,46 @@ pub(crate) fn offline_check() -> anyhow::Result<()> {
     // Count it once, even if it came between regular samples.
     let mut edge = Wait::new(1, 0, t);
     for n in [2,4,6,8,10] {
-        ensure!(!edge.ready_for_start(at(n), false, || Some(true)));
+        ensure!(!edge.ready_for_start(at(n), || Some(true)));
     }
-    ensure!(!edge.ready_for_start(at(11), true, || None));
+    edge.simulate().0.send(Ok(())).unwrap();
+    ensure!(edge.released()?);
+    ensure!(!edge.ready_for_start(at(11), || None));
+    ensure!(!edge.released()?);
     ensure!(edge.errors == 1 && edge.since.is_none());
     for k in 1..=14 {
-        ensure!(!edge.ready_for_start(at(11+2*k), true, || None));
+        ensure!(!edge.ready_for_start(at(11+2*k), || None));
         ensure!(edge.failed() == (k == 14));
     }
     let mut slow = Wait::new(1, 0, t);
     for n in [2,6,10,14] { ensure!(!slow.observe(at(n), || Some(true))); }
     ensure!(slow.observe(at(18), || Some(true)));
+    // Offline, lost API hint and a suspend-sized gap invalidate an earlier
+    // successful check. No command until a new clean result arrives.
+    for interruption in [Some(false), None, Some(true)] {
+        let mut w = Wait::new(1, 0, t);
+        ensure!(!w.observe(at(2), || Some(true)));
+        w.simulate().0.send(Ok(())).unwrap();
+        ensure!(w.released()?);
+        let next = if interruption == Some(true) {
+            20 // suspend, no intermediate sample
+        } else {
+            ensure!(!w.ready_for_start(at(4), || interruption));
+            ensure!(!w.released()?);
+            6
+        };
+        for n in [0,2,4,6,8] {
+            ensure!(!w.ready_for_start(at(next+n), || Some(true)) && w.needs_watch());
+        }
+        w.simulate().0.send(Ok(())).unwrap();
+        ensure!(w.released()? && w.ready_for_start(at(next+9), || Some(true)));
+    }
+    let mut w = Wait::new(1, 0, t);
+    ensure!(!w.observe(at(2), || Some(true)));
+    let (tx, gate) = w.simulate();
+    ensure!(!w.ready_for_start(at(4), || Some(false)) && !gate.closed());
+    tx.send(Ok(())).unwrap();
+    ensure!(!w.released()? && gate.closed());
+    ensure!(!w.ready_for_start(at(6), || Some(true)) && w.needs_watch());
     crate::app::River::check_login_tun()
 }

@@ -206,8 +206,8 @@ pub(super) fn download(release: &Release, destination: &Path, progress: impl Fn(
 pub(super) fn offline_check() -> Result<()> {
     const TAG: &str = "river-v0.1.7-full.10";
     const NAME: &str = "River-0.1.7-Full.10-Windows-x64.zip";
-    ensure!(version(super::CURRENT_TAG).is_some());
-    ensure!(version(super::CURRENT_TAG) > version("river-v0.1.7-full.5"));
+    ensure!(version(super::CURRENT_TAG) == Some([0, 1, 7, 7]));
+    ensure!(version(super::CURRENT_TAG) > version("river-v0.1.7-full.6"));
     ensure!(version(TAG) == Some([0, 1, 7, 10]));
     ensure!(version(TAG) > version("river-v0.1.7-full.9"));
     ensure!(version("river-v0.1.8-full.1") > version(TAG));

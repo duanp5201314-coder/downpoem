@@ -36,6 +36,10 @@ def main(args):
     assert request.rstrip().endswith('check.preflight(|| guard::before_service_start(&svc, check))?;\n        let ok = unsafe {')
     guard = plain_file(src/'src/tunnel/guard.rs').read_text('utf8')
     observing = guard[guard.index('pub(super) fn before_service_start'):guard.index('fn stable_release(')]
+    watcher = guard[guard.index('pub(crate) fn watch_release'):guard.index('pub(super) fn before_service_start')]
+    assert 'observe_service(&svc, check, Window::Watch)' in watcher and 'SERVICE_QUERY_STATUS' in watcher
+    assert 'observe_service(svc, check, Window::Final)' in observing
+    assert 'service_window(\n        window,' in observing
     assert observing.index('service_window(') < observing.index('check.checking()?') < observing.index('adapter_up("Meta")?') < observing.index('svc.status()?')
     assert all(key in observing for key in ('dwCurrentState', 'dwWin32ExitCode', 'dwServiceSpecificExitCode', 'pinned_snapshot()?', 'start.elapsed()'))
     terminal = guard[guard.index('if ok && clear && waited <= limit'):guard.index('if waited >= limit')]
