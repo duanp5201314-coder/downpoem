@@ -230,6 +230,17 @@ impl Library {
     pub fn open_desktop(dir: &Path) -> Result<Self> {
         Self::read(dir, true)
     }
+    /// Deny changes to the selected encrypted file until the incoming
+    /// desktop has read it again after BEGIN. No writes or migration here.
+    pub(crate) fn pin_for_handover(dir: &Path) -> Result<Option<crate::local_file::Input>> {
+        for name in [CURRENT_LIBRARY, PREVIOUS_LIBRARY, "library.dat"] {
+            let file = dir.join(name);
+            if file.try_exists()? {
+                return Ok(Some(crate::local_file::Input::open(&file)?));
+            }
+        }
+        Ok(None)
+    }
     fn read(dir: &Path, desktop: bool) -> Result<Self> {
         // A damaged newer library must never silently roll back to older
         // preferences, credentials, or an outdated subscription.

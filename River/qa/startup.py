@@ -1,11 +1,91 @@
 """Exercise release-only state checks. Optional local read, never start a session."""
 import argparse, ctypes, json, os, subprocess, sys
+from hashlib import sha256
 from pathlib import Path
 
 HERE=Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE))
-from gate import environment,local_directory,plain_file,sha
+from gate import DIR_KEYS,environment,local_directory,plain_file,sha
 from verify import preflight
+
+CROSS = '--check-cross'
+SOURCE = '--check-cross-source'
+TARGET = '--check-cross-target'
+RECOVER = '--check-cross-recover'
+
+def check_environment(out, env):
+    private = local_directory(out / 'empty-environment')
+    assert {child.name for child in private.iterdir()} == set(DIR_KEYS)
+    for key in DIR_KEYS:
+        child = local_directory(private / key)
+        assert env[key] == str(child) and not any(child.iterdir()), key
+
+def cross_checks(app, digest, out, env, rows):
+    # Mirror release_update/package.rs. Only the preflighted desktop is executable.
+    files = ('runtime/mihomo.exe', 'runtime/resources/ASN.mmdb', 'runtime/resources/Country.mmdb',
+             'runtime/resources/geoip.dat', 'runtime/resources/geosite.dat',
+             'licenses/Rust-and-fonts.txt', 'licenses/Mihomo-GPL-3.0.txt',
+             'licenses/V2Fly-domain-list-MIT.txt', 'licenses/DB-IP-CC-BY-4.0.txt',
+             'source/mihomo-1.19.35.zip', 'README.txt')
+    contents = {name: ('offline fixture ' + name).encode('ascii') for name in files}
+    contents['River.exe'] = plain_file(app).read_bytes()
+    hashes = {name: sha256(data).hexdigest() for name, data in contents.items()}
+    assert hashes['River.exe'] == digest
+    manifest = ''.join(f'{value}  {name}\n' for name, value in hashes.items()).encode('ascii')
+    contents['SHA256SUMS.txt'] = manifest
+    hashes['SHA256SUMS.txt'] = sha256(manifest).hexdigest()
+    base = out / '跨目录 测试'
+    base.mkdir()
+    source, target = base / 'A', base / 'B'
+    expected = {source: hashes.copy(), target: hashes.copy()}
+    for root in expected:
+        root.mkdir()
+        for name, data in contents.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open('xb') as f:
+                f.write(data)
+
+    def unchanged():
+        check_environment(out, env)
+        assert sha(plain_file(app)) == digest
+        assert set(local_directory(base).iterdir()) == set(expected)
+        for root, inventory in expected.items():
+            paths = {root / name for name in inventory}
+            dirs = {root, *(path.parent for path in paths)}
+            for folder in dirs:
+                assert set(local_directory(folder).iterdir()) == {p for p in paths | dirs if p.parent == folder}
+            for name, value in inventory.items():
+                path = plain_file(root / name)
+                assert path.stat().st_nlink == 1 and sha(path) == value, (root.name, name)
+
+    def check(name, root, options, code):
+        assert root == (target if options[0] == TARGET else source)
+        assert options in ([CROSS], [CROSS, 'extra'], [SOURCE], [TARGET], [RECOVER])
+        unchanged()
+        try:
+            result = subprocess.run([root / 'River.exe', *options], cwd=out, env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                creationflags=subprocess.CREATE_NO_WINDOW, timeout=40)
+        finally:
+            unchanged()
+        assert result.returncode == code, (name, result.returncode, code, result.stderr[:256])
+        assert result.stdout.decode('utf8').strip() == ('River · offline cross OK' if code == 0 else ''), name
+        if name != 'crossExtraFile':
+            assert not result.stderr, name
+        rows.append(dict(name=name, code=result.returncode))
+
+    check('cross', source, [CROSS], 0)
+    check('badCross', source, [CROSS, 'extra'], 2)
+    check('crossSourceNoParent', source, [SOURCE], 2)
+    check('crossTargetNoParent', target, [TARGET], 2)
+    check('crossRecoverNoParent', source, [RECOVER], 2)
+    # Run last so the rejected tree remains intact for inspection.
+    extra = b'unexpected file in target'
+    with (target / 'extra.txt').open('xb') as f:
+        f.write(extra)
+    expected[target]['extra.txt'] = sha256(extra).hexdigest()
+    check('crossExtraFile', source, [CROSS], 2)
 
 def main(args):
     assert __debug__ and os.name=='nt' and not ctypes.windll.shell32.IsUserAnAdmin()
@@ -16,8 +96,14 @@ def main(args):
     out=local_directory(args.out,new=True)
     assert not out.is_relative_to(candidate) and not out.is_relative_to(src)
     app,digests,source_count=preflight(build,candidate,src)
+    import takeover
+    takeover.check(src / 'src')
+    import cross
+    cross.check(src / 'src')
     main=plain_file(src/'src/main.rs').read_text('utf8')
     code=main[main.index('fn main()'):main.index('tunnel::bootstrap()')]
+    # Never dispatch unknown selectors to the normal startup path.
+    assert all(f'"{flag}"' in code for flag in (CROSS, SOURCE, TARGET, RECOVER))
     pure=code[code.index('"--check-tun-state"'):code.index('"--tun-status"')]
     observe=code[code.index('"--tun-status"'):code.index('"--check-activity"')]
     for block in [pure,observe]:
@@ -35,9 +121,16 @@ def main(args):
     # clean samples. No further work may follow the atomic commit before SCM.
     assert request.rstrip().endswith('check.preflight(|| guard::before_service_start(&svc, check))?;\n        let ok = unsafe {')
     guard = plain_file(src/'src/tunnel/guard.rs').read_text('utf8')
-    observing = guard[guard.index('pub(super) fn before_service_start'):guard.index('fn stable_release(')]
+    teardown = guard[guard.index('pub(crate) fn observe_shutdown'):guard.index('fn stable_release(')]
+    assert all(k in teardown for k in ('check_meta()?', 'stopped()?', 'receipt()?', 'snapshot_for(Some(&saved))?'))
+    assert not any(k in teardown for k in ('StartService', 'ControlService', 'Command::', '.kill(', '.set_value(', 'delete_'))
+    observing = guard[guard.index('pub(super) fn before_service_start'):guard.index('pub(crate) fn observe_shutdown')]
     watcher = guard[guard.index('pub(crate) fn watch_release'):guard.index('pub(super) fn before_service_start')]
     assert 'observe_service(&svc, check, Window::Watch)' in watcher and 'SERVICE_QUERY_STATUS' in watcher
+    login = plain_file(src/'src/login_tun.rs').read_text('utf8')
+    assert 'let manual = self.manual;' in login and 'guard::watch_release(&worker, manual, background)' in login
+    assert watcher.index('if !manual {') < watcher.index('Window::Login') < watcher.index('else if background') < watcher.index('Window::Watch') < watcher.index('} else {') < watcher.index('Window::Quick')
+    assert 'Window::Quick | Window::Final => false' in guard
     assert 'observe_service(svc, check, Window::Final)' in observing
     assert 'service_window(\n        window,' in observing
     assert observing.index('service_window(') < observing.index('check.checking()?') < observing.index('adapter_up("Meta")?') < observing.index('svc.status()?')
@@ -63,7 +156,9 @@ def main(args):
             from online_guard import state
         before=state()
     out.mkdir(exist_ok=False)
+    assert local_directory(out)==out
     env=environment(out)
+    check_environment(out, env)
     rows=[]
     cases=[('policy',['--check-tun-state'],0),('badPolicy',['--check-tun-state','extra'],2),
            ('badRead',['--tun-status','extra'],2),('policyAgain',['--check-tun-state'],0),
@@ -106,7 +201,9 @@ def main(args):
         else:
             assert not stdout
         rows.append(dict(name=name,code=result.returncode))
-    assert not any(f.is_file() for f in (out/'empty-environment').rglob('*'))
+    cross_checks(app, digests['River.exe'], out, env, rows)
+    if args.observe: assert state()==before, 'Connectivity changed'
+    check_environment(out, env)
     report=dict(app=digests['River.exe'],service=None,sources=source_count,
                 extracted=bool(args.candidate),checks=rows,observed=args.observe,live_start=False,
                 service_exit=exit_codes)

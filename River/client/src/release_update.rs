@@ -1,5 +1,7 @@
 //! Desktop application updates are independent of subscription refresh.
 //! No polling thread while idle. Native and tray pumps share one deadline.
+pub(crate) mod cross;
+mod directory;
 mod feed;
 mod install;
 mod restart;
@@ -8,7 +10,7 @@ mod publisher;
 pub(crate) use install::{recover_owner, recover_startup};
 pub(crate) use restart::{awaiting_restart, restart_ready, wants_frame};
 use restart::restart_confirmed;
-pub(crate) fn check_files()->anyhow::Result<()> { install::offline_files() }
+pub(crate) fn check_files()->anyhow::Result<()> { install::offline_files()?; cross::offline_check() }
 mod package;
 
 use crate::{app::River, design::{button, card, dim, head, switch}, platform::ProxyState};
@@ -17,8 +19,8 @@ use egui::{Context, Ui};
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::{sync::mpsc::{self, Receiver, TryRecvError}, time::{Duration, Instant}};
 
-pub(crate) const LABEL: &str = "River 0.1.7 Full.7";
-const CURRENT_TAG: &str = "river-v0.1.7-full.7";
+pub(crate) const LABEL: &str = "River 0.1.7 Full.8";
+const CURRENT_TAG: &str = "river-v0.1.7-full.8";
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const RELEASES: &str = "https://github.com/duanp5201314-coder/downpoem/releases/latest";
 
@@ -29,6 +31,7 @@ enum Outcome {
 
 #[derive(Default)]
 pub(crate) struct Updates {
+    directory: directory::Directory,
     desktop: bool,
     due: Option<Instant>,
     job: Option<Receiver<Outcome>>,
@@ -88,7 +91,9 @@ impl River {
     }
 
     fn release_block(&self) -> Option<&'static str> {
-        if self.worker.link_lost() {
+        if self.has_directory_origin() {
+            Some("本次已跨目录接管，请保留两处文件。完整退出后可从新目录启动。")
+        } else if self.worker.link_lost() {
             Some("网络进程已失联，请重新打开 River 后再更新。")
         } else if self.login_wait.is_some() {
             Some("请先取消本次 TUN 等待，或等启动完成后再更新。")
@@ -149,6 +154,7 @@ impl River {
     }
 
     pub(crate) fn poll_release_checks(&mut self) {
+        if self.updates.exiting { return; }
         if !self.updates.desktop { return; }
         if self.updates.due.is_some_and(|at| Instant::now() >= at) {
             self.updates.due = None;
@@ -188,6 +194,7 @@ impl River {
     }
 
     pub(crate) fn request_update_exit(&mut self, ctx: &Context) -> bool {
+        self.poll_directory_request();
         if self.updates.apply && self.updates.prepared.is_some() {
             self.updates.apply = false;
             if !self.updates.mode_unchanged(self.running) {
@@ -213,6 +220,7 @@ impl River {
     }
 
     pub(crate) fn update_failed(&mut self,message:String) {
+        self.clear_directory_request();
         self.updates.exiting=false;
         self.updates.apply=false;
         self.updates.failed=true;
@@ -224,7 +232,7 @@ impl River {
     }
 
     pub(crate) fn release_panel(&mut self, ui: &mut Ui, settings: bool) {
-        if !settings && self.updates.offered.is_none() { return; }
+        if !settings && self.updates.offered.is_none() && !self.has_directory_prompt() { return; }
         let p = self.p;
         card(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -249,6 +257,7 @@ impl River {
                 });
                 dim(ui, p, "只检查版本，不自动安装。检查时不会上传订阅或配置。");
             }
+            if settings || self.has_directory_prompt() { self.directory_panel(ui); }
             if let Some(r) = &self.updates.offered {
                 let caption = format!("可更新至 {}  ·  {:.1} MiB",
                     r.name.trim_end_matches("-Windows-x64.zip").replace('-', " "), r.size as f64 / 1048576.);
@@ -293,6 +302,8 @@ impl River {
 #[cfg(not(feature = "preview"))]
 pub(crate) fn offline_check() -> Result<()> {
     restart::check()?;
+    directory::offline_check()?;
+    crate::platform::cross_notice::offline_check()?;
     signature::check()?;
     let mut state = Updates::default();
     ensure!(!state.mode_unchanged(false) && !state.mode_unchanged(true));

@@ -58,6 +58,8 @@ impl Drop for Watch {
 
 pub(crate) struct Wait {
     pub(crate) manual: bool,
+    pub(crate) background: bool,
+    first_probe: Option<Instant>,
     watch: Option<Watch>,
     released: bool,
     last_status: Option<&'static str>,
@@ -71,7 +73,7 @@ pub(crate) struct Wait {
 
 impl Wait {
     pub(crate) fn new(selected: usize, revision: u64, now: Instant) -> Self {
-        Self { manual: false, watch: None, released: false, last_status: None, selected, revision, next: now + INTERVAL, since: None, samples: 0, errors: 0 }
+        Self { manual: false, background: false, first_probe: None, watch: None, released: false, last_status: None, selected, revision, next: now + INTERVAL, since: None, samples: 0, errors: 0 }
     }
 
     pub(crate) fn failed(&self) -> bool { self.errors >= 15 }
@@ -89,13 +91,28 @@ impl Wait {
     pub(crate) fn begin(&mut self, wake: crate::worker::Wake) -> anyhow::Result<()> {
         let gate = Arc::new(LaunchCheck::default());
         let worker = gate.clone();
+        let manual = self.manual;
+        let background = self.background;
+        self.first_probe.get_or_insert_with(Instant::now);
         let (tx, result) = mpsc::channel();
         std::thread::Builder::new().name("River adapter check".into()).spawn(move || {
-            let reply = crate::tunnel::guard::watch_release(&worker);
+            let reply = crate::tunnel::guard::watch_release(&worker, manual, background);
             if tx.send(reply).is_ok() { wake.request_repaint(); }
         })?;
         self.watch = Some(Watch { gate, result });
         Ok(())
+    }
+
+    // Include stalled OS calls. One deadline per intent, even when losing
+    // connectivity invalidates a previously clean result and requires a recheck.
+    fn probe_budget(&self) -> Duration {
+        Duration::from_secs(if self.manual && !self.background { 3 } else { 120 })
+    }
+
+    pub(crate) fn expired(&self, now: Instant) -> bool {
+        self.first_probe.is_some_and(|start| {
+            now.saturating_duration_since(start) >= self.probe_budget() + Duration::from_millis(500)
+        })
     }
 
     pub(crate) fn released(&mut self) -> anyhow::Result<bool> {
@@ -119,10 +136,22 @@ impl Wait {
         self.last_status.replace(state) != Some(state)
     }
 
+    pub(crate) fn login_progress(&self) -> Option<(u8, &'static str)> {
+        let (seconds, hint) = self.watch.as_ref()?.gate.release_progress()?;
+        let left = self.probe_budget().saturating_sub(self.first_probe?.elapsed());
+        Some((seconds.min(left.as_millis().div_ceil(1000) as u8), hint))
+    }
+
     pub(crate) fn status(&self) -> &'static str {
         if let Some(w) = &self.watch {
             if w.gate.release_progress().is_some() {
-                return "正在后台等旧网卡释放。复核通过后自动继续，也可取消或切换模式。";
+                return if self.manual && !self.background {
+                    "正在快速复核旧网卡，约 3 秒后仍未释放将提供其他选项。"
+                } else if self.manual {
+                    "正在后台等旧网卡释放。复核通过后自动继续，也可取消或切换模式。"
+                } else {
+                    "登录自动 TUN · 正在等 Windows 释放旧网卡，尚未启动服务。复核通过后自动继续。"
+                };
             }
             return "正在后台核对 TUN 服务和网卡。";
         }
@@ -133,6 +162,7 @@ impl Wait {
     pub(crate) fn simulate(&mut self) -> (mpsc::Sender<anyhow::Result<()>>, Arc<LaunchCheck>) {
         let gate = Arc::new(LaunchCheck::default());
         let (tx, result) = mpsc::channel();
+        self.first_probe.get_or_insert_with(Instant::now);
         self.watch = Some(Watch { gate: gate.clone(), result });
         (tx, gate)
     }

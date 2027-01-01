@@ -40,17 +40,126 @@ impl River {
         }
     }
 
+    fn transfer_card(&mut self, ui: &mut Ui) {
+        use crate::takeover::{Recovery, Status, VALID_FOR};
+        if cfg!(feature = "preview") { return; }
+        if !self.tun || self.login_wait.is_some() {
+            // A reopened window can still have a pending switch or a warning,
+            // even when the new desktop has no TUN preference selected.
+            if !self.transfer.as_ref().is_some_and(|p| matches!(p.status, Status::Failed(_)
+                | Status::Rechecking | Status::Releasing | Status::Starting | Status::Verifying | Status::Recovering)) {
+                self.transfer = None;
+                return;
+            }
+        }
+        if self.running && self.transfer.is_none() { return; }
+        let p = self.p;
+        let age = self.transfer.as_ref().map(|t|t.at.elapsed()).unwrap_or_default();
+        if self.transfer.as_ref().is_some_and(|t| matches!(t.status,Status::Eligible(_))
+            && (age >= VALID_FOR || t.revision!=self.library_revision || t.slot!=self.lib.selected)) {
+            self.transfer = None;
+        }
+        let state = self.transfer.as_ref().map(|t|t.status.clone());
+        ui.add_space(5.);
+        card(p).show(ui, |ui| {
+            head(ui, "从 Clash Verge 接管");
+            let mut retry=false;
+            match state {
+                None => {
+                    dim(ui,p,"先检查配置、TUN 授权、端口和路由。预检不会关闭 Meta，确认切换后可能短暂断网或直连。");
+                    if ui.add_enabled(!self.busy, button("预检接管",p,false)).clicked() {
+                        self.begin_transfer(false);
+                    }
+                }
+                Some(Status::Eligible(_)) => {
+                    dim(ui,p,"预检通过。确认后会临时关闭 Clash Verge 的 TUN，再以当前配置启动 River。");
+                    ui.label("切换时连接可能中断或暂时直连。失败时仅在确认安全后恢复原 TUN。");
+                    dim(ui,p,"请勿同时修改 Clash Verge。其界面偏好不会改变，重载配置可能再次启用 Meta。");
+                    ui.horizontal_wrapped(|ui| {
+                        let armed=age>=std::time::Duration::from_millis(700) && !self.busy;
+                        if ui.add_enabled(armed,button("确认接管并开启 TUN",p,true)).clicked() {
+                            self.begin_transfer(true);
+                        }
+                        if ui.button("取消").clicked() { self.transfer=None; }
+                        dim(ui,p,&format!("预检还有 {} 秒有效", VALID_FOR.as_secs().saturating_sub(age.as_secs())));
+                    });
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+                }
+                Some(Status::Blocked(reason)) => {
+                    ui.label(format!("预检未通过，未请求关闭 Meta。{reason}"));
+                    retry=true;
+                }
+                Some(Status::Failed(outcome)) => {
+                    ui.label(match outcome {
+                        Recovery::Untouched => "检查已取消或状态已变化，未请求关闭 Meta。",
+                        Recovery::AlreadyOn => "未接管，已复核 Clash Verge 的 Meta 网卡和路由。",
+                        Recovery::Restored => "River 未能完成接管。已重新开启 Clash Verge TUN，并复核 Meta 网卡和路由。",
+                        Recovery::Uncertain => "未能确认网络已恢复。请检查 River 是否已停，再到 Clash Verge 检查虚拟网卡模式。请勿同时开启两个 TUN。",
+                    });
+                    retry=self.tun && outcome!=Recovery::Uncertain;
+                    if !retry && ui.button("知道了").clicked() {self.transfer=None;}
+                }
+                Some(Status::Connected) => {
+                    ui.label("River TUN 已接管，网卡和路由已复核。");
+                    dim(ui,p,"Clash Verge 仍在运行。重载其配置可能重开 Meta。停止 River 不会自动开启 Meta。");
+                    if ui.button("收起").clicked() {self.transfer=None;}
+                }
+                Some(progress) => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        ui.label(match progress {
+                            Status::Checking => "正在检查授权、端口和当前 TUN，尚未切换…",
+                            Status::Rechecking => "正在重新核实预检结果…",
+                            Status::Releasing => "正在等待 Meta 释放网卡和路由…",
+                            Status::Starting => "正在启动 River TUN…",
+                            Status::Verifying => "正在复核 River 网卡与路由…",
+                            Status::Recovering => "接管未完成，正在核实能否恢复 Meta…",
+                            _ => unreachable!(),
+                        });
+                    });
+                }
+            }
+            if retry && ui.add_enabled(!self.busy,button("重新预检",p,false)).clicked() {
+                self.begin_transfer(false);
+            }
+        });
+    }
+
     pub fn home(&mut self, ui: &mut Ui) {
         let p = self.p;
         ScrollArea::vertical().id_salt("overview").show(ui, |ui| {
             self.release_panel(ui, false);
             if let Some(wait) = self.login_wait.as_ref() {
                 let status = wait.status();
+                let progress = wait.login_progress();
+                let mode = if !wait.manual { "登录自动 TUN" }
+                    else if wait.background { "后台等待" } else { "快速检查" };
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(status);
+                    if let Some((seconds, reason)) = progress {
+                        ui.label(format!("{mode} · {reason}。尚未请求服务，剩余约 {seconds} 秒。"));
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+                    } else {
+                        ui.label(status);
+                    }
                     if ui.button("取消本次等待").clicked() {
                         self.cancel_login_wait();
                     }
+                });
+            }
+            if let Some(hint) = self.residue_hint() {
+                card(p).show(ui, |ui| {
+                    head(ui, "旧网卡尚未释放");
+                    ui.label(hint);
+                    dim(ui, p, "本次未请求服务。可重新点击启动 TUN，或在后台等网卡释放后自动启动一次。");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("继续后台等待").on_hover_text("根据阻塞项最多等 12 秒或 120 秒，复核通过后自动启动一次，可取消。").clicked() {
+                            self.continue_release_watch();
+                        }
+                        if ui.button("改用普通代理").on_hover_text("仅切换模式，不启动内核或更改系统代理。").clicked() {
+                            self.select_local_after_residue();
+                        }
+                        if ui.button("收起").clicked() { self.cancel_login_wait(); }
+                    });
                 });
             }
             let width = ui.available_width();
@@ -167,6 +276,7 @@ impl River {
                     });
                 });
             });
+            self.transfer_card(ui);
             ui.add_space(5.);
             card(p).show(ui, |ui| {
                 ui.set_min_width((width - 42.).max(200.));
@@ -1503,6 +1613,26 @@ impl River {
                     });
                     dim(ui, p, "登录后等 Windows 报告互联网稳定，再用所选配置尝试一次。需已授权的 RiverTun，会接管路由和 DNS。手动打开不触发。");
                 }
+                let cleanup = self.tray.as_ref().and_then(|t| t.shutdown_cleanup());
+                ui.horizontal(|ui| {
+                    ui.label("关机时自动清理内核");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_enabled_ui(cleanup.is_some(), |ui| {
+                            if switch(ui, p, cleanup.unwrap_or(false)).clicked() {
+                                if let (Some(tray), Some(on)) = (self.tray.as_mut(), cleanup) {
+                                    if let Err(error) = tray.set_shutdown_cleanup(!on) {
+                                        self.note(error, true);
+                                    }
+                                }
+                            }
+                        });
+                    });
+                });
+                dim(ui, p, if cleanup.is_some() {
+                    "确认关机或重启后，优先停止 River 自己的内核并等待 TUN 网卡释放，最多约 4 秒。关闭后保留常规退出清理。"
+                } else {
+                    "关机通知暂不可用，仍可手动停止内核。"
+                });
                 ui.horizontal(|ui| {
                     ui.label("启动时静默收至托盘");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1717,7 +1847,16 @@ Get-FileHash -Algorithm SHA256 -LiteralPath 'C:\Program Files\RiverTun\RiverTun.
                     ui.horizontal_wrapped(|ui| {
                         ui.colored_label(p.error, format!("上次启动 TUN 失败。{issue}"));
                         if ui.small_button("知道了").clicked() {
+                            if self.login_check_issue == Some(issue) { self.login_check_issue = None; }
                             self.last_tun_issue = None;
+                        }
+                    });
+                }
+                if let Some(issue) = self.login_check_issue.filter(|s| Some(*s) != self.last_tun_issue) {
+                    ui.horizontal_wrapped(|ui| {
+                        dim(ui, p, format!("登录时的预检记录（当时未启动 TUN）  {issue}"));
+                        if ui.small_button("收起记录").clicked() {
+                            self.login_check_issue = None;
                         }
                     });
                 }
@@ -2481,7 +2620,7 @@ impl River {
                     }
                     return;
                 }
-            Dialog::Tun=>("下次启动时开启 TUN？","确认后请点「启动 TUN」。启动会创建网卡并接管路由和 DNS。检测到 Meta 正在使用时，River 会保留当前连接并取消启动。启动失败会保留选择，停止内核后自动取消。".to_owned(),"选择 TUN"),
+            Dialog::Tun=>("下次启动时开启 TUN？","选择后不会立即切换。使用 Clash Verge 的 Meta 时，请在概览点「预检接管」。普通「启动 TUN」仍会避让 Meta。开启 TUN 会接管路由和 DNS，已有连接可能中断。".to_owned(),"选择 TUN"),
                 Dialog::Proxy=>("接管 Windows 系统代理？",format!("将当前用户的系统代理指向 127.0.0.1:{}。请先关闭其他客户端的系统代理，以免冲突。关闭开关或正常退出时，River 会尝试还原原有设置。",self.lib.port),"接管代理"),
                 Dialog::Remove(i)=>("移除配置副本？",format!("将从 River 移除「{}」以及该副本的前置规则和订阅地址。原版文件会保留。",self.lib.profiles[*i].name),"移除"),
                 Dialog::RemoveRule(i)=>("移除前置规则？",format!("将从当前配置移除此规则\n{}",self.lib.selected_profile().unwrap().overrides[*i]),"移除"),

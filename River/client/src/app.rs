@@ -192,6 +192,9 @@ pub struct River {
     pub(crate) autostart: bool,
     pub(crate) login_tun_enabled: bool,
     pub(crate) login_wait: Option<crate::login_tun::Wait>,
+    pub(crate) transfer: Option<crate::takeover::Panel>,
+    // Only a completed quick probe can offer a new, explicit background watch.
+    manual_residue: Option<(usize, u64, &'static str)>,
     pub(crate) clash_scheme: platform::SchemeState,
     deferred_uri: bool,
     pub(crate) hotkey_statuses: Vec<HotkeyStatus>,
@@ -221,6 +224,8 @@ pub struct River {
     last_sample: Option<Instant>,
     message: Option<(String, bool, Instant)>,
     pub(crate) last_tun_issue: Option<&'static str>,
+    // Keep only a predefined hint for this login, never raw service errors.
+    pub(crate) login_check_issue: Option<&'static str>,
     #[cfg(feature = "preview")]
     pub preview: crate::preview::Preview,
 }
@@ -244,10 +249,10 @@ impl River {
     pub fn new(dir: PathBuf, lib: Library) -> Self {
         let wake = Wake::new();
         let worker = Worker::new(dir.clone(), wake.clone());
-        Self::with_worker(dir, lib, wake, worker)
+        Self::with_worker(dir, lib, wake, worker, false)
     }
 
-    pub(crate) fn with_worker(dir: PathBuf, lib: Library, wake: Wake, worker: Worker) -> Self {
+    pub(crate) fn with_worker(dir: PathBuf, lib: Library, wake: Wake, worker: Worker, keep_policy: bool) -> Self {
         let c = wake.clone();
         let mut tray = Tray::new(LOGO.to_vec(), 64, move || c.request_repaint());
         let mut message = tray
@@ -277,7 +282,8 @@ impl River {
             hotkey_statuses,
         );
         app.login_tun_enabled = autostart && platform::login_tun_enabled();
-        app.sync_proxy_policy(false);
+        // A resumed live worker already holds its policy and lease.
+        if !keep_policy { app.sync_proxy_policy(false); }
         app.sync_tray();
         app
     }
@@ -321,6 +327,8 @@ impl River {
             updates: Default::default(),
             login_tun_enabled: false,
             login_wait: None,
+            transfer: None,
+            manual_residue: None,
             dir,
             lib,
             page: Page::Home,
@@ -393,6 +401,7 @@ impl River {
             last_sample: None,
             message,
             last_tun_issue: None,
+            login_check_issue: None,
             #[cfg(feature = "preview")]
             preview: Default::default(),
         }
@@ -609,6 +618,13 @@ impl River {
         !self.busy && !self.importing && self.editor.is_none()
             && self.dialog.is_none() && !self.tun_locked()
     }
+    // Restore only the existence bit. The encrypted link never crosses
+    // the desktop channel, and the normal form still requires consent.
+    pub(crate) fn resume_deferred_import(&mut self) -> bool {
+        self.deferred_uri = !cfg!(feature = "preview") && !self.dir.as_os_str().is_empty()
+            && platform::has_pending_uri(&self.dir);
+        self.deferred_uri
+    }
     pub(crate) fn consume_pending_uri(&mut self) {
         if self.worker.link_lost() { return; }
         if cfg!(feature = "preview") || self.dir.as_os_str().is_empty() {
@@ -728,7 +744,7 @@ impl River {
                         .selected_profile()
                         .map(|p| p.choices.clone())
                         .unwrap_or_default(),
-                    exe: self.lib.exe.clone(),
+                    exe: self.session_core(),
                     yaml,
                     close_connections: self.lib.auto_close_connections,
                     allow_lan: self.lib.allow_lan,
@@ -757,7 +773,7 @@ impl River {
                     .selected_profile()
                     .map(|p| p.choices.clone())
                     .unwrap_or_default(),
-                exe: self.lib.exe.clone(),
+                exe: self.session_core(),
                 yaml,
                 port: self.lib.port,
                 allow_lan: self.lib.allow_lan,
@@ -801,7 +817,37 @@ impl River {
         }
     }
 
+    pub(crate) fn residue_hint(&self) -> Option<&'static str> {
+        let (profile, revision, hint) = self.manual_residue?;
+        (self.tun && !self.running && !self.busy && !self.importing
+            && self.login_wait.is_none() && !self.worker.link_lost()
+            && self.lib.selected == profile && self.library_revision == revision
+            && self.proxy == ProxyState::Off && self.editor.is_none()
+            && self.dialog.is_none() && self.pending_prefs.is_none()
+            && !self.has_uncommitted_edits() && !self.updates.was_interrupted()
+        ).then_some(hint)
+    }
+
+    pub(crate) fn continue_release_watch(&mut self) {
+        if self.residue_hint().is_none() { return; }
+        // A new user request, with fresh Meta, service and identity checks.
+        self.start_desktop();
+        if let Some(wait) = self.login_wait.as_mut() {
+            wait.background = true;
+            self.message = None;
+        }
+    }
+
+    pub(crate) fn select_local_after_residue(&mut self) {
+        if self.residue_hint().is_none() { return; }
+        self.cancel_login_wait();
+        self.tun = false;
+        self.sync_tray();
+        self.note("已选择普通代理。点击「启动内核」后可在本机使用，系统代理未更改。", false);
+    }
+
     pub(crate) fn cancel_login_wait(&mut self) {
+        self.manual_residue = None;
         if self.login_wait.take().is_some() {
             self.note("已取消本次 TUN 等待", false);
         }
@@ -831,7 +877,7 @@ impl River {
     // Consume the one-shot before starting. No automatic fallback or retry.
     pub(crate) fn poll_login_tun(&mut self) -> u32 {
         if let Some(wait) = &mut self.login_wait {
-            if wait.needs_watch() && wait.begin(self.wake.clone()).is_err() {
+            if wait.needs_watch() && !wait.expired(Instant::now()) && wait.begin(self.wake.clone()).is_err() {
                 self.login_wait = None;
                 self.note("无法启动只读网卡检查，未请求服务。", true);
                 self.wake.request_repaint();
@@ -858,11 +904,26 @@ impl River {
             return u32::MAX;
         }
         let wait = self.login_wait.as_mut().unwrap();
-        let released = match wait.released() {
+        // A busy UI can pick up a completed diagnostic after the deadline.
+        // Retain its explanation, but never act on a late success.
+        let result = wait.released();
+        if wait.expired(now) && result.is_ok() {
+            self.login_wait = None;
+            self.handle(Event::StartFailed(true, crate::tunnel::guard::CHECK_FAILED.to_owned()));
+            if !manual { self.login_check_issue = self.last_tun_issue; }
+            self.wake.request_repaint();
+            return u32::MAX;
+        }
+        let released = match result {
             Ok(done) => done,
             Err(error) => {
+                let offer = manual && !wait.background && error.is::<crate::tunnel::guard::ManualResidue>();
                 self.login_wait = None;
                 self.handle(Event::StartFailed(true, error.to_string()));
+                if offer {
+                    self.manual_residue = self.last_tun_issue.map(|hint| (self.lib.selected, self.library_revision, hint));
+                }
+                if !manual { self.login_check_issue = self.last_tun_issue; }
                 self.wake.request_repaint();
                 return u32::MAX;
             }
@@ -1000,6 +1061,8 @@ impl River {
         view.poll_login_with(at(2), || panic!(), || panic!(), no);
         ensure!(gate.closed() && !view.busy && !view.tun && rx.try_recv().is_err());
         ensure!(view.last_tun_issue.is_some_and(|s| s.contains("已授权")));
+        let early_issue = view.last_tun_issue;
+        ensure!(view.login_check_issue == early_issue);
         view.tun = true;
         view.autostart = false;
         for cancel in [true, false] {
@@ -1017,6 +1080,61 @@ impl River {
                 view.busy = false;
             }
             ensure!(gate.closed() && view.login_wait.is_none() && rx.try_recv().is_err());
+        }
+        // A quick timeout offers choices. No action occurs until a user decides.
+        for option in 0..5 {
+            view.tun = true;
+            view.start_desktop();
+            let pending = view.login_wait.as_mut().unwrap();
+            ensure!(pending.manual && !pending.background);
+            let (tx, gate) = pending.simulate();
+            tx.send(Err(crate::tunnel::guard::simulated_residue())).unwrap();
+            let poll_at = if option == 4 { at(8) } else { at(3) };
+            view.poll_login_with(poll_at, || panic!(), || panic!(), no);
+            ensure!(gate.closed() && view.login_wait.is_none());
+            ensure!(view.residue_hint().is_some_and(|s| s.contains("接口列表")));
+            view.poll_login_with(at(65), || panic!(), || panic!(), no);
+            ensure!(rx.try_recv().is_err());
+            match option {
+                0 => {
+                    view.select_local_after_residue();
+                    ensure!(!view.tun && view.proxy == ProxyState::Off);
+                }
+                1 => {
+                    view.library_revision += 1;
+                    view.continue_release_watch();
+                    ensure!(view.residue_hint().is_none() && view.login_wait.is_none());
+                }
+                _ => {
+                    view.continue_release_watch();
+                    let watch = view.login_wait.as_mut().unwrap();
+                    ensure!(watch.manual && watch.background);
+                    let (later, second) = watch.simulate();
+                    if option == 2 {
+                        view.cancel_login_wait();
+                        ensure!(later.send(Ok(())).is_err());
+                    } else {
+                        later.send(Ok(())).unwrap();
+                        view.poll_login_with(at(18), || panic!(), || panic!(),
+                            || crate::tunnel::guard::ensure_meta_free(option == 3));
+                        if option == 4 {
+                            ensure!(matches!(rx.try_recv(), Ok(Command::Start { tun: true, slot: 1, .. })));
+                            view.busy = false;
+                        }
+                    }
+                    ensure!(second.closed());
+                }
+            }
+            ensure!(view.login_wait.is_none() && !view.busy && rx.try_recv().is_err());
+        }
+        for queued in [false, true] {
+            view.tun = true;
+            view.start_desktop();
+            let (late, gate) = view.login_wait.as_mut().unwrap().simulate();
+            if queued { late.send(Ok(())).unwrap(); }
+            view.poll_login_with(at(10), || panic!(), || panic!(), no);
+            ensure!(gate.closed() && late.send(Ok(())).is_err() && view.residue_hint().is_none());
+            ensure!(view.login_wait.is_none() && rx.try_recv().is_err());
         }
         view.tun = false;
         view.autostart = true;
@@ -1050,6 +1168,8 @@ impl River {
             }
             ensure!(rx.try_recv().is_err());
         }
+        view.handle(Event::Ready("v".into(), "rule".into(), true));
+        ensure!(view.last_tun_issue.is_none() && view.login_check_issue == early_issue);
         Ok(())
     }
 
@@ -1181,6 +1301,7 @@ impl River {
                         self.command(Command::Stop);
                     }
                 } else {
+                    self.invalidate_transfer();
                     self.tun = !self.tun;
                     self.sync_tray();
                 }
@@ -1206,6 +1327,8 @@ impl River {
     }
     pub fn command(&mut self, cmd: Command) {
         if matches!(&cmd, Command::Start {..} | Command::Stop | Command::Proxy(_)) {
+            self.invalidate_transfer();
+            self.manual_residue = None;
             self.login_wait = None;
         }
         if self.worker.link_lost() {
@@ -1243,7 +1366,154 @@ impl River {
     pub(crate) fn select_tun(&mut self) {
         self.tun = true;
     }
+    fn invalidate_transfer(&mut self) {
+        use crate::takeover::Status;
+        if self.transfer.as_ref().is_some_and(|p| matches!(p.status,
+            Status::Checking | Status::Eligible(_))) {
+            self.transfer = None;
+        }
+    }
+    pub(crate) fn resume_transfer(&mut self, status: crate::takeover::Status) {
+        use crate::takeover::{Panel, Status};
+        // Only display the owner's observation. Never reconstruct an offer
+        // or start either core when a desktop window is replaced.
+        match &status {
+            Status::Rechecking | Status::Releasing | Status::Starting | Status::Verifying | Status::Recovering =>
+                self.busy = true,
+            Status::Failed(_) => {}
+            Status::Connected if self.running && self.tun => {}
+            _ => return,
+        }
+        self.transfer = Some(Panel {
+            slot: self.lib.selected, revision: self.library_revision,
+            at: Instant::now(), status,
+        });
+    }
+    fn transfer_ready(&self) -> bool {
+        !cfg!(feature = "preview") && self.tun && !self.running && !self.busy
+            && self.page == Page::Home && self.visible && !self.park
+            && self.proxy == ProxyState::Off && self.login_wait.is_none()
+            && self.dialog.is_none() && !self.importing && self.editor.is_none()
+            && self.pending_prefs.is_none() && !self.worker.link_lost()
+            && !self.updates.was_interrupted() && !self.has_uncommitted_edits()
+            && crate::bundle::bundled(&self.lib.exe)
+            && self.lib.selected_profile().is_some_and(|p| !p.enhancement.has_script())
+    }
+
+    pub(crate) fn begin_transfer(&mut self, confirm: bool) {
+        use crate::takeover::{Action, Panel, Status, VALID_FOR};
+        if !self.transfer_ready() {
+            self.note("接管需要选中已授权的配置、使用随附内核、保存编辑并结束其他任务。", true);
+            return;
+        }
+        let now = Instant::now();
+        let (action, status) = if confirm {
+            let Some(Panel { slot, revision, at, status: Status::Eligible(id) }) = &self.transfer else {return};
+            let elapsed = now.saturating_duration_since(*at);
+            if *slot != self.lib.selected || *revision != self.library_revision || elapsed >= VALID_FOR {
+                self.transfer = None;
+                self.note("预检已过期，请重新检查。", true);
+                return;
+            }
+            // Repeated clicks on the probe must not confirm a network change.
+            if elapsed < std::time::Duration::from_millis(700) { return; }
+            (Action::Confirm(*id), Status::Rechecking)
+        } else {
+            (Action::Probe, Status::Checking)
+        };
+        let Ok(yaml) = self.lib.effective_yaml() else {
+            self.transfer = None;
+            self.note("无法生成当前配置，尚未请求接管。", true);
+            return;
+        };
+        let Some(profile) = self.lib.selected_profile() else {return};
+        self.command(Command::Takeover {
+            action, slot:self.lib.selected, choices:profile.choices.clone(),
+            exe:self.session_core(), yaml, port:self.lib.port,
+        });
+        if self.busy {
+            self.manual_residue = None;
+            self.last_tun_issue = None;
+            self.transfer = Some(Panel {
+                slot:self.lib.selected, revision:self.library_revision, at:now, status,
+            });
+        }
+    }
+
+    #[cfg(not(feature = "preview"))]
+    pub(crate) fn check_takeover_panel() -> anyhow::Result<()> {
+        use crate::takeover::{Action,Status,VALID_FOR};
+        use anyhow::ensure;
+        let (mut view, rx) = Self::offline_display(&Context::default());
+        view.visible = true;
+        view.park = false;
+        view.page = Page::Home;
+        view.tun = true;
+        view.lib.exe = crate::bundle::core();
+        view.begin_transfer(false);
+        ensure!(rx.try_recv().is_err()); // no profile, no direct fallback
+        view.lib.profiles.push(crate::profiles::import("offline".into(),
+            crate::profiles::Source::Text(crate::profiles::DIRECT.into()))?);
+        view.lib.selected = 1;
+        view.begin_transfer(true);
+        ensure!(rx.try_recv().is_err()); // only after a positive preflight
+        for i in 0..5 {
+            view.begin_transfer(false);
+            ensure!(matches!(rx.try_recv(),Ok(Command::Takeover{action:Action::Probe,..})));
+            view.handle(Event::Takeover(Status::Eligible(9)));
+            view.handle(Event::Done);
+            view.begin_transfer(true); // double click
+            ensure!(rx.try_recv().is_err());
+            view.transfer.as_mut().unwrap().at -= if i==0 { VALID_FOR } else { std::time::Duration::from_secs(2) };
+            match i {
+                1 => view.library_revision+=1,
+                2 => view.transfer=None,
+                3 => view.tun=false,
+                _ => {}
+            }
+            view.begin_transfer(true);
+            view.begin_transfer(true);
+            if i==4 {
+                ensure!(matches!(rx.try_recv(),Ok(Command::Takeover{action:Action::Confirm(9),..})));
+            }
+            ensure!(rx.try_recv().is_err());
+            view.tun=true;
+        }
+        // An owner built without transfer support may finish without
+        // sending a terminal event. Never leave a stale confirmation.
+        view.handle(Event::Done);
+        ensure!(matches!(view.transfer.as_ref().map(|p|&p.status),
+            Some(Status::Failed(crate::takeover::Recovery::Uncertain))));
+        view.busy = true;
+        view.start_desktop();
+        ensure!(matches!(view.transfer.as_ref().map(|p|&p.status),
+            Some(Status::Failed(crate::takeover::Recovery::Uncertain))));
+        view.busy = false;
+        view.transfer=None;
+        view.begin_transfer(false);
+        ensure!(matches!(rx.try_recv(), Ok(Command::Takeover{action:Action::Probe,..})));
+        view.handle(Event::Done);
+        ensure!(matches!(view.transfer.as_ref().map(|p|&p.status), Some(Status::Blocked(_))));
+        view.begin_transfer(false);
+        ensure!(matches!(rx.try_recv(), Ok(Command::Takeover{action:Action::Probe,..})));
+        view.handle(Event::Takeover(Status::Eligible(12)));
+        view.handle(Event::Done);
+        view.set_foreground(false);
+        ensure!(view.transfer.is_none());
+        view.handle(Event::Takeover(Status::Eligible(12)));
+        ensure!(view.transfer.is_none());
+        view.handle(Event::Takeover(Status::Releasing));
+        ensure!(view.busy && view.transfer.is_some());
+        view.handle(Event::Takeover(Status::Connected)); // no Ready event
+        view.handle(Event::Done);
+        ensure!(matches!(view.transfer.as_ref().map(|p|&p.status),
+            Some(Status::Failed(crate::takeover::Recovery::Uncertain))));
+        Ok(())
+    }
+
     fn start_desktop(&mut self) {
+        self.invalidate_transfer();
+        self.manual_residue = None;
         if !self.tun || cfg!(feature = "preview") {
             self.start();
             return;
@@ -1314,7 +1584,7 @@ impl River {
                     .selected_profile()
                     .map(|p| p.choices.clone())
                     .unwrap_or_default(),
-                exe: self.lib.exe.clone(),
+                exe: self.session_core(),
                 yaml,
                 port: self.lib.port,
                 tun: self.tun,
@@ -1679,6 +1949,11 @@ impl River {
         self.activity.observe(&ev, &self.mode, self.tun);
         match ev {
             Event::Ready(v, m, tun) => {
+                if self.transfer.as_ref().is_some_and(|p| matches!(p.status,
+                    crate::takeover::Status::Failed(_) | crate::takeover::Status::Blocked(_))) {
+                    self.transfer = None;
+                }
+                self.manual_residue = None;
                 if tun {
                     self.last_tun_issue = None;
                     if matches!(&self.message, Some((text, false, _)) if text == CANCEL_MISSED) {
@@ -1807,6 +2082,19 @@ impl River {
                 }
             }
             Event::GroupDelays(group, id, res) => self.group_probe_done(group, id, res),
+            Event::Takeover(status) => {
+                use crate::takeover::Status;
+                if let Some(panel) = self.transfer.as_mut() {
+                    if matches!(&status, Status::Eligible(_)) && !matches!(panel.status, Status::Checking)
+                        || matches!(&status, Status::Connected) && !(self.running && self.tun) {
+                        return;
+                    }
+                    panel.at = Instant::now();
+                    panel.status = status;
+                } else {
+                    self.resume_transfer(status);
+                }
+            }
             Event::TunRetry => {}
             Event::StartCancelled => self.note("已取消本次 TUN 启动。", false),
             Event::StartFailed(tun, message) => {
@@ -1857,6 +2145,7 @@ impl River {
             Event::StartIncomplete(true, false) => self.note(MISSING_DETAILS, true),
             Event::StartIncomplete(false, false) => {}
             Event::Stopped(proxy) => {
+                self.transfer = None;
                 self.running = false;
                 self.proxy = proxy;
                 self.tun = false;
@@ -2011,6 +2300,17 @@ impl River {
             }
             Event::Error(e) => self.note(e, true),
             Event::Done => {
+                use crate::takeover::{Recovery, Status};
+                if let Some(panel) = self.transfer.as_mut() {
+                    match panel.status {
+                        Status::Checking => panel.status = Status::Blocked(
+                            "未收到预检结果。请在方便时完整退出并重开当前版本。".into()),
+                        Status::Rechecking | Status::Releasing | Status::Starting
+                        | Status::Verifying | Status::Recovering =>
+                            panel.status = Status::Failed(Recovery::Uncertain),
+                        _ => {}
+                    }
+                }
                 if matches!(self.rules, RuleView::Loading) {
                     self.rules = RuleView::Failed;
                 }
@@ -2170,6 +2470,7 @@ impl River {
                         fg,
                     );
                     if resp.clicked() {
+                        if page != Page::Home { self.invalidate_transfer(); }
                         self.page = page;
                         self.message = None;
                     }
@@ -2362,6 +2663,8 @@ impl River {
         self.visible = visible;
         self.meter.pause();
         if !visible {
+            self.cancel_directory_prompt();
+            self.invalidate_transfer();
             self.dismiss_health();
             self.dismiss_selected_files();
             self.frame_stats.stop();
@@ -2413,6 +2716,8 @@ impl River {
     // Closing a window never requests a process exit. End this event loop
     // only when the tray can take over, otherwise minimize to the taskbar.
     pub fn close_requested(&mut self) -> bool {
+        self.cancel_directory_prompt();
+        self.invalidate_transfer();
         if self.worker.link_lost() {
             self.park = false;
             return true;
@@ -2507,6 +2812,7 @@ impl River {
             }?;
             match dispatch {
                 Dispatch::Show => {
+                    self.check_directory_notice();
                     self.consume_pending_uri();
                     return Ok(true);
                 }
@@ -2518,6 +2824,7 @@ impl River {
 
     pub fn draw(&mut self, ctx: &Context) {
         self.drain();
+        if self.page != Page::Home { self.invalidate_transfer(); }
         if self.worker.link_lost() {
             CentralPanel::default()
                 .frame(Frame::new().fill(self.p.bg).inner_margin(Margin::same(28)))

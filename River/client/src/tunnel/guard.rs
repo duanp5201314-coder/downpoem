@@ -328,14 +328,178 @@ fn pinned_snapshot() -> Result<impl FnMut() -> Result<State>> {
         state
     })
 }
+
+// Only the first rollback probe after a confirmed start may wait for that
+// service to exit. STOPPED still requires the caller's full takeover_check.
+pub(super) fn takeover_wait_stopped(svc: &super::access::Sc, expected_pid: u32) -> Result<()> {
+    takeover_wait_service(svc, RollbackWait::Connected(expected_pid))
+}
+
+// Only after this request's StartServiceW succeeded but its channel never
+// opened. The host may still be waiting up to 15 s for the handshake.
+pub(super) fn takeover_wait_unconnected(
+    svc: &super::access::Sc,
+    observed: Option<u32>,
+) -> Result<()> {
+    takeover_wait_service(svc, RollbackWait::Unconnected(observed))
+}
+
+enum RollbackWait {
+    Connected(u32),
+    Unconnected(Option<u32>),
+}
+
+fn takeover_wait_service(svc: &super::access::Sc, wait: RollbackWait) -> Result<()> {
+    let started = std::time::Instant::now();
+    takeover_stop_window(
+        wait,
+        || {
+            let s = svc.status()?;
+            Ok((s.dwCurrentState, s.dwProcessId))
+        },
+        || started.elapsed(),
+        thread::sleep,
+    )
+}
+
+fn takeover_stop_window(
+    wait: RollbackWait,
+    mut status: impl FnMut() -> Result<(u32, u32)>,
+    elapsed: impl Fn() -> Duration,
+    mut pause: impl FnMut(Duration),
+) -> Result<()> {
+    use windows_sys::Win32::System::Services::{SERVICE_RUNNING, SERVICE_START_PENDING};
+    const STEP: Duration = Duration::from_millis(100);
+    const TIMEOUT: &str = "等待 RiverTun 服务停止超时。";
+    const CHANGED: &str = "RiverTun 服务进程已变化。";
+    let (limit, mut expected) = match wait {
+        RollbackWait::Connected(pid) => (Duration::from_secs(11), Some(pid)),
+        RollbackWait::Unconnected(observed) => (Duration::from_secs(18), observed),
+    };
+    ensure!(expected != Some(0), "无法确认本次 RiverTun 服务进程。");
+    let mut stopping = false;
+    loop {
+        ensure!(elapsed() <= limit, TIMEOUT);
+        let (state, pid) = status().map_err(|_| anyhow::anyhow!("无法读取 RiverTun 服务状态。"))?;
+        let spent = elapsed();
+        ensure!(spent <= limit, TIMEOUT);
+        // SCM does not define a PID for STOPPED and may clear it during
+        // STOP_PENDING. Once shutdown begins, never follow a running service.
+        match state {
+            SERVICE_STOPPED => return Ok(()),
+            // The PID may be undefined here. It is never used until a RUNNING sample.
+            SERVICE_START_PENDING if !stopping && expected.is_none() => {}
+            SERVICE_RUNNING if !stopping => ensure!(pid != 0, CHANGED),
+            SERVICE_STOP_PENDING => stopping = true,
+            _ => bail!("RiverTun 服务状态已变化。"),
+        }
+        // A zero STOP_PENDING PID cannot erase a previously observed identity.
+        if state != SERVICE_START_PENDING && pid != 0 {
+            match expected {
+                Some(previous) => ensure!(pid == previous, CHANGED),
+                None => expected = Some(pid),
+            }
+        }
+        ensure!(spent <= limit - STEP, TIMEOUT);
+        pause(STEP);
+    }
+}
+
+// The caller owns the Meta and route checks. snapshot_for still rejects a
+// Meta alias sharing the recorded River GUID, even when Meta is allowed up.
+pub(super) fn takeover_check(svc: &super::access::Sc, wait_for_removal: bool) -> Result<()> {
+    let started = std::time::Instant::now();
+    takeover_window(
+        wait_for_removal,
+        || {
+            let s = svc.status()?;
+            Ok((s.dwCurrentState, s.dwWin32ExitCode, s.dwServiceSpecificExitCode))
+        },
+        receipt,
+        snapshot_for,
+        || started.elapsed(),
+        thread::sleep,
+    )
+}
+
+fn takeover_window(
+    wait_for_removal: bool,
+    mut status: impl FnMut() -> Result<(u32, u32, u32)>,
+    mut owner: impl FnMut() -> Result<Option<String>>,
+    mut probe: impl FnMut(Option<&str>) -> Result<State>,
+    elapsed: impl Fn() -> Duration,
+    mut pause: impl FnMut(Duration),
+) -> Result<()> {
+    const STEP: Duration = Duration::from_millis(100);
+    const LIMIT: Duration = Duration::from_secs(2);
+    const ID_CHANGED: &str = "River 网卡身份已变化。";
+    const STATUS_CHANGED: &str = "RiverTun 服务状态已变化。";
+    const LATE: &str = "River 网卡检查超时。";
+    let mut read_status = || status().map_err(|_| anyhow::anyhow!("无法读取 RiverTun 服务状态。"));
+    let mut read_owner = || owner().map_err(|_| anyhow::anyhow!("无法读取 River 网卡记录。"));
+    let initial = read_status()?;
+    ensure!(initial.0 == SERVICE_STOPPED, "RiverTun 服务尚未停止。");
+    // Pin absence too: a first run with no receipt must stay a first run.
+    let saved = read_owner()?;
+    ensure!(elapsed() <= LIMIT, LATE);
+    let mut confirm = || -> Result<()> {
+        ensure!(elapsed() <= LIMIT, LATE);
+        ensure!(read_status()? == initial, STATUS_CHANGED);
+        ensure!(read_owner()? == saved, ID_CHANGED);
+        ensure!(elapsed() <= LIMIT, LATE);
+        Ok(())
+    };
+    let mut clear = false;
+    loop {
+        let state = probe(saved.as_deref()).map_err(|_| anyhow::anyhow!(CHECK_FAILED))?;
+        confirm()?;
+        match state {
+            State::Clear if clear => return Ok(()),
+            State::Clear => clear = true,
+            State::Pending(_) if wait_for_removal && elapsed() <= LIMIT - STEP => clear = false,
+            State::Pending(_) => bail!("River 网卡尚未完全释放。"),
+            State::Active => bail!("River 网卡仍在使用。"),
+            State::Block => bail!("同名 River 网卡缺少可核对的记录。"),
+            State::Changed => bail!(ID_CHANGED),
+            State::Busy => bail!(STATUS_CHANGED),
+        }
+        // Never shorten the gap between clear samples near the deadline.
+        ensure!(elapsed() <= LIMIT - STEP, LATE);
+        pause(STEP);
+        confirm()?;
+    }
+}
+
+fn pending_hint(kind: Residue) -> &'static str {
+    match kind {
+        Residue::Alias => ALIAS_LEFT,
+        Residue::RowOnly => ROW_LEFT,
+        Residue::Connection => LINK_LEFT,
+        Residue::Device => DEVICE_LEFT,
+        Residue::Ghost => GHOST_LEFT,
+    }
+}
+
+// A choice may only be offered after a verified, disconnected residue.
+// Never infer eligibility from text or from a historical SCM exit code.
+#[derive(Debug)]
+pub(crate) struct ManualResidue(Residue);
+impl std::fmt::Display for ManualResidue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(pending_hint(self.0))
+    }
+}
+impl std::error::Error for ManualResidue {}
+
+#[cfg(not(feature = "preview"))]
+pub(crate) fn simulated_residue() -> anyhow::Error {
+    anyhow::Error::new(ManualResidue(Residue::Alias))
+}
+
 fn ready(state: State) -> Result<()> {
     match state {
         State::Clear => Ok(()),
-        State::Pending(Residue::Alias) => bail!(ALIAS_LEFT),
-        State::Pending(Residue::RowOnly) => bail!(ROW_LEFT),
-        State::Pending(Residue::Connection) => bail!(LINK_LEFT),
-        State::Pending(Residue::Device) => bail!(DEVICE_LEFT),
-        State::Pending(Residue::Ghost) => bail!(GHOST_LEFT),
+        State::Pending(kind) => bail!(pending_hint(kind)),
         State::Active => bail!(ACTIVE),
         State::Changed => bail!(CHANGED),
         State::Busy => bail!(BUSY),
@@ -376,6 +540,8 @@ fn release_error(status: (u32, u32, u32)) -> bool {
 // retire an adapter. A Start command never buys another long wait.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Window {
+    Quick,
+    Login,
     Watch,
     Final,
 }
@@ -392,6 +558,7 @@ fn service_window(
 ) -> Result<()> {
     // The service can spend 9 s releasing the adapter and up to 1.2 s
     // confirming removal after child exit. Never queue behind a live session.
+    const QUICK_LIMIT: Duration = Duration::from_secs(3);
     const STOP_LIMIT: Duration = Duration::from_secs(12);
     const RELEASE_LIMIT: Duration = Duration::from_secs(12);
     const PROBE_LIMIT: Duration = Duration::from_secs(2);
@@ -410,12 +577,15 @@ fn service_window(
         ensure_meta_free(meta)?;
         match status.0 {
             SERVICE_STOP_PENDING => {
-                ensure!(window == Window::Watch, BUSY);
+                ensure!(window != Window::Final, BUSY);
                 ensure!(idle_since.is_none(), "RiverTun 状态已变化，已取消启动。");
+                let limit = if window == Window::Quick { QUICK_LIMIT } else { STOP_LIMIT };
+                let spent = elapsed();
                 ensure!(
-                    elapsed() < STOP_LIMIT,
+                    spent < limit,
                     "上次 RiverTun 仍在退出，本次没有启动。请稍后检查 TUN 状态。"
                 );
+                delay = delay.min(limit - spent);
             }
             SERVICE_STOPPED => {
                 let observed = elapsed();
@@ -425,11 +595,14 @@ fn service_window(
                 );
                 // The final check includes opening its snapshot, all probes
                 // and the terminal Meta/SCM read in a single short budget.
-                let since = if window == Window::Final {
-                    ensure!(observed <= PROBE_LIMIT, CHECK_LATE);
-                    Duration::ZERO
-                } else {
-                    *idle_since.get_or_insert(observed)
+                let since = match window {
+                    Window::Final => {
+                        ensure!(observed <= PROBE_LIMIT, CHECK_LATE);
+                        Duration::ZERO
+                    }
+                    // One manual budget, including STOP_PENDING and all probes.
+                    Window::Quick => *idle_since.get_or_insert(Duration::ZERO),
+                    _ => *idle_since.get_or_insert(observed),
                 };
                 let initial = *initial_status.get_or_insert(status);
                 // Even two otherwise clean reads cannot span different
@@ -447,14 +620,20 @@ fn service_window(
                     Ok(State::Clear) => true,
                     Ok(State::Pending(kind)) => {
                         saw_residue = true;
-                        // The device can be gone before IP Helper retires its
-                        // row, even on a clean SCM stop. Never start over it.
-                        if window == Window::Watch
-                            && ((matches!(kind, Residue::RowOnly | Residue::Alias)
-                            && release_error(initial)) ||
-                            (*kind == Residue::RowOnly && initial == (SERVICE_STOPPED, 0, 0)))
-                            && waited <= RELEASE_LIMIT
-                        {
+                        // On login the IP row, device and connection records
+                        // may retire in any order, even after a clean stop.
+                        // Only pinned, disconnected leftovers reach Pending.
+                        let clean = initial == (SERVICE_STOPPED, 0, 0);
+                        let release = release_error(initial);
+                        let eligible = match window {
+                            Window::Login => clean || release,
+                            Window::Watch => {
+                                (*kind == Residue::RowOnly && clean)
+                                    || (matches!(kind, Residue::RowOnly | Residue::Alias) && release)
+                            }
+                            Window::Quick | Window::Final => false,
+                        };
+                        if eligible && waited <= RELEASE_LIMIT {
                             extended = true;
                         }
                         false
@@ -466,6 +645,8 @@ fn service_window(
                 // reset it, and a read error never counts as a clear sample.
                 let limit = if window == Window::Final {
                     PROBE_LIMIT
+                } else if window == Window::Quick {
+                    QUICK_LIMIT
                 } else if extended {
                     LINGER_LIMIT
                 } else if saw_residue {
@@ -486,6 +667,9 @@ fn service_window(
                 }
                 if waited >= limit {
                     let last = sample.context(CHECK_FAILED)?;
+                    if let (Window::Quick, State::Pending(kind)) = (window, last) {
+                        bail!(ManualResidue(kind));
+                    }
                     if extended && release_error(initial) {
                         match last {
                             State::Pending(Residue::RowOnly) => bail!(LINGER_ROW),
@@ -519,11 +703,17 @@ fn service_window(
 // A desktop-side, read-only early check. It cannot request a service start.
 // The owner will still independently check the current receipt, service and
 // network state immediately before issuing its one authorized start.
-pub(crate) fn watch_release(check: &LaunchCheck) -> Result<()> {
+pub(crate) fn watch_release(check: &LaunchCheck, manual: bool, background: bool) -> Result<()> {
     check.preflight(|| {
         check_meta()?;
         let svc = super::access::Sc::service(SERVICE_QUERY_STATUS)?.context(super::SERVICE_REQUIRED)?;
-        observe_service(&svc, check, Window::Watch)
+        if !manual {
+            observe_service(&svc, check, Window::Login)
+        } else if background {
+            observe_service(&svc, check, Window::Watch)
+        } else {
+            observe_service(&svc, check, Window::Quick)
+        }
     })
 }
 
@@ -554,6 +744,80 @@ fn observe_service(svc: &super::access::Sc, check: &LaunchCheck, window: Window)
         check,
     )
 }
+// A positive owner receipt only confirms its cleanup attempt. During a
+// committed shutdown, let Windows retire the same adapter within whatever
+// is left of the desktop's budget. No write, start, stop or repair here.
+pub(crate) fn observe_shutdown(until: std::time::Instant) {
+    use std::time::Instant;
+    if Instant::now() >= until { return; }
+    let Ok(Some(saved)) = receipt() else { return; };
+    let _ = observe_retirement(
+        || {
+            check_meta()?;
+            if !stopped()? || receipt()?.as_ref() != Some(&saved) { return Ok(State::Changed); }
+            let state = snapshot_for(Some(&saved))?;
+            if receipt()?.as_ref() != Some(&saved) { return Ok(State::Changed); }
+            Ok(state)
+        },
+        || until.saturating_duration_since(Instant::now()),
+        thread::sleep,
+    );
+}
+
+fn observe_retirement(
+    mut sample: impl FnMut() -> Result<State>,
+    left: impl Fn() -> Duration,
+    mut pause: impl FnMut(Duration),
+) -> bool {
+    const STEP: Duration = Duration::from_millis(125);
+    let mut clear = false;
+    while !left().is_zero() {
+        match sample() {
+            Ok(State::Clear) if clear => return !left().is_zero(),
+            Ok(State::Clear) => clear = true,
+            Ok(State::Pending(_)) => clear = false,
+            _ => return false,
+        }
+        if left() <= STEP { break; }
+        pause(STEP);
+    }
+    false
+}
+
+#[cfg(not(feature = "preview"))]
+fn check_retirement() -> Result<()> {
+    use std::cell::Cell;
+    let pending = State::Pending(Residue::Alias);
+    for (samples, ms, count, success) in [
+        (vec![State::Clear, State::Clear], 1850, 2, true),
+        (vec![pending, State::Clear, pending, State::Clear, State::Clear], 650, 5, true),
+        (vec![pending; 20], 500, 4, false),
+        (vec![State::Clear; 2], 125, 1, false),
+        (vec![State::Clear; 2], 0, 0, false),
+        (vec![State::Changed], 4000, 1, false),
+        (vec![State::Active], 4000, 1, false),
+        (vec![State::Busy], 4000, 1, false),
+        (vec![State::Block], 4000, 1, false),
+    ] {
+        let left = Cell::new(Duration::from_millis(ms));
+        let mut n = 0;
+        let done = observe_retirement(
+            || { let x = samples[n]; n += 1; Ok(x) },
+            || left.get(), |d| left.set(left.get() - d),
+        );
+        ensure!(n == count && done == success);
+    }
+    ensure!(!observe_retirement(|| bail!(CHECK_FAILED), || Duration::from_secs(1), |_| panic!()));
+    let left = Cell::new(Duration::from_millis(250));
+    ensure!(!observe_retirement(
+        || {
+            if left.get().as_millis() == 125 { left.set(Duration::ZERO); }
+            Ok(State::Clear)
+        }, || left.get(), |d| left.set(left.get() - d),
+    ));
+    Ok(())
+}
+
 fn stable_release(mut read: impl FnMut() -> Result<State>, mut pause: impl FnMut()) -> Result<()> {
     // A connection can vanish before PnP publishes the final state. Require
     // two consecutive clean samples, not just a momentary missing alias.
@@ -704,6 +968,134 @@ fn check_release_wait(row: State) -> Result<()> {
     let clock = Cell::new(0u64);
     let now = || Duration::from_millis(clock.get());
     let advance = |d: Duration| clock.set(clock.get() + d.as_millis() as u64);
+    // After a clean service stop, Windows may keep the same disconnected
+    // interface and its device record for longer than 12 seconds at login.
+    // Reproduce an old disconnected row persisting with a previous 1109.
+    let manual = Window::Quick;
+    let blocked = gate.preflight(|| service_window(
+        manual, || Ok((false, prior)), || Ok(State::Pending(Residue::Alias)),
+        now, advance, &gate,
+    ));
+    ensure!(blocked.is_err() && clock.get() == 3_000, "manual wait {}ms", clock.get());
+    clock.set(0);
+    ensure!(blocked.unwrap_err().is::<ManualResidue>() && !gate.waiting());
+    for status in [prior, (SERVICE_STOPPED, 0, 0)] {
+        for kind in [Residue::Alias, Residue::Device, Residue::Connection, Residue::Ghost, Residue::RowOnly] {
+            for (until, end, pass) in [(0, 100, true), (2_900, 3_000, true), (3_000, 3_000, false), (13_000, 3_000, false)] {
+                clock.set(0);
+                let result = gate.preflight(|| service_window(
+                    manual, || Ok((false, status)),
+                    || Ok(if clock.get() < until { State::Pending(kind) } else { State::Clear }),
+                    now, |d| {
+                        if let Some(n) = gate.release_seconds() { assert!(n <= 3); }
+                        advance(d);
+                    }, &gate,
+                ));
+                ensure!(result.is_ok() == pass && clock.get() == end);
+                if until > 3_000 {
+                    let error = result.unwrap_err();
+                    ensure!(error.is::<ManualResidue>() && error.to_string() == pending_hint(kind));
+                }
+                ensure!(gate.release_seconds().is_none() && !gate.waiting());
+            }
+        }
+    }
+    for (until, pass) in [(2_900, true), (3_000, false), (5_000, false)] {
+        clock.set(0);
+        let r = gate.preflight(|| service_window(
+            manual, || Ok((false, if clock.get() < until { (SERVICE_STOP_PENDING, 0, 0) } else { prior })),
+            || Ok(State::Clear), now, advance, &gate,
+        ));
+        ensure!(clock.get() == 3_000 && r.is_ok() == pass);
+    }
+    for state in [State::Active, State::Changed, State::Block, State::Busy] {
+        clock.set(0);
+        let err = gate.preflight(|| service_window(
+            manual, || Ok((false, prior)),
+            || Ok(if clock.get() < 900 { row } else { state }),
+            now, advance, &gate,
+        )).unwrap_err();
+        ensure!(!err.is::<ManualResidue>() && clock.get() == 900);
+    }
+    for meta in [true, false] {
+        clock.set(0);
+        let err = gate.preflight(|| service_window(
+            manual,
+            || Ok(if clock.get() == 2_600 {
+                if meta { (true, prior) } else { (false, (SERVICE_STOPPED, 0, 0)) }
+            } else { (false, prior) }),
+            || Ok(row), now, advance, &gate,
+        )).unwrap_err();
+        ensure!(err.to_string() == if meta { super::META_IN_USE } else { EXIT_CHANGED });
+        ensure!(clock.get() == 2_600);
+    }
+    clock.set(0);
+    let login = Window::Login;
+    let normal = (SERVICE_STOPPED, 0, 0);
+    let result = gate.preflight(|| service_window(
+        login, || Ok((false, normal)),
+        || Ok(if clock.get() < 13_000 { State::Pending(Residue::Alias) } else { State::Clear }),
+        now, advance, &gate,
+    ));
+    ensure!(result.is_ok() && clock.get() == 13_100,
+        "login: observed {:?} at {}ms, expected two clear samples by 13100ms",
+        result.err().map(|e| e.to_string()), clock.get());
+    clock.set(0);
+    // Only verified leftovers are eligible. Count from the first STOPPED
+    // observation, with no extra grace for a final single clear sample.
+    for status in [normal, prior] {
+        for kind in [Residue::Alias, Residue::Device, Residue::Connection, Residue::Ghost, Residue::RowOnly] {
+            for (until, end, ok) in [(40_000, 40_100, true), (119_900, 120_000, true),
+                                     (120_000, 120_000, false), (120_100, 120_000, false)] {
+                clock.set(0);
+                let result = gate.preflight(|| service_window(
+                    login, || Ok((false, status)),
+                    || Ok(if clock.get() < until { State::Pending(kind) } else { State::Clear }),
+                    now, advance, &gate,
+                ));
+                ensure!(result.is_ok() == ok && clock.get() == end);
+                ensure!(gate.release_seconds().is_none() && !gate.waiting());
+            }
+        }
+    }
+    for status in [(SERVICE_STOPPED, 0, 1109), (SERVICE_STOPPED, 1066, 1108)] {
+        clock.set(0);
+        let result = gate.preflight(|| service_window(
+            login, || Ok((false, status)), || Ok(State::Pending(Residue::Alias)), now, advance, &gate,
+        ));
+        ensure!(result.unwrap_err().to_string() == ALIAS_LEFT && clock.get() == 12_000);
+    }
+    for (block, hint) in [(State::Active, ACTIVE), (State::Changed, CHANGED),
+                          (State::Block, OTHER), (State::Busy, BUSY)] {
+        clock.set(0);
+        let result = gate.preflight(|| service_window(
+            login, || Ok((false, normal)),
+            || Ok(if clock.get() < 15_000 { State::Pending(Residue::Ghost) } else { block }),
+            now, advance, &gate,
+        ));
+        ensure!(result.unwrap_err().to_string() == hint && clock.get() == 15_000);
+    }
+    for (meta, status, hint) in [(true, normal, super::META_IN_USE), (false, prior, EXIT_CHANGED),
+                                (false, (SERVICE_STOP_PENDING, 0, 0), "RiverTun 状态已变化，已取消启动。")] {
+        clock.set(0);
+        let result = gate.preflight(|| service_window(
+            login, || Ok(if clock.get() < 15_000 { (false, normal) } else { (meta, status) }),
+            || Ok(State::Pending(Residue::Connection)), now, advance, &gate,
+        ));
+        ensure!(result.unwrap_err().to_string() == hint && clock.get() == 15_000);
+    }
+    clock.set(0);
+    let cancel = LaunchCheck::default();
+    let result = cancel.preflight(|| service_window(
+        login, || { cancel.checking()?; Ok((false, normal)) },
+        || Ok(State::Pending(Residue::Device)), now,
+        |d| {
+            advance(d);
+            if clock.get() == 15_000 { assert!(cancel.cancel()); }
+        }, &cancel,
+    ));
+    ensure!(result.unwrap_err().is::<Cancelled>() && clock.get() == 15_000);
+    ensure!(cancel.release_seconds().is_none());
     // After the background watch, a returning alias cannot trap the
     // foreground in another 120 s wait. No request on one clean sample,
     // an overrun in the terminal query, a new owner or a cancellation.
@@ -1020,7 +1412,264 @@ fn check_release_wait(row: State) -> Result<()> {
 }
 
 #[cfg(not(feature = "preview"))]
+fn check_takeover_wait_unconnected() -> Result<()> {
+    use std::cell::Cell;
+    use windows_sys::Win32::System::Services::{SERVICE_RUNNING, SERVICE_START_PENDING};
+
+    const PID: u32 = 4207;
+    let starting = (SERVICE_START_PENDING, 0);
+    let running = (SERVICE_RUNNING, PID);
+    let pending = (SERVICE_STOP_PENDING, PID);
+    let stopping = (SERVICE_STOP_PENDING, 0);
+    let stopped = (SERVICE_STOPPED, 0);
+    ensure!(takeover_stop_window(
+        RollbackWait::Unconnected(Some(0)), || panic!(), || Duration::ZERO, |_| panic!(),
+    ).is_err());
+    for (observed, samples, pass) in [
+        (None, vec![stopped], true),
+        (None, vec![starting, starting, stopped], true),
+        (None, vec![starting, running, running, pending, stopping, stopped], true),
+        (None, vec![starting, stopping, stopped], true),
+        (None, vec![running, stopped], true),
+        (None, vec![pending, stopped], true),
+        (Some(PID), vec![running, pending, stopped], true),
+        (Some(PID), vec![stopped], true),
+        (Some(PID), vec![(SERVICE_RUNNING, PID + 1)], false),
+        (Some(PID), vec![(SERVICE_STOP_PENDING, PID + 1)], false),
+        (Some(PID), vec![starting], false),
+        (None, vec![running, starting], false),
+        (None, vec![(SERVICE_START_PENDING, PID + 1), running, stopped], true),
+        (None, vec![starting, (SERVICE_RUNNING, 0)], false),
+        (None, vec![running, (SERVICE_RUNNING, PID + 1)], false),
+        (None, vec![running, (SERVICE_STOP_PENDING, PID + 1)], false),
+        (None, vec![pending, stopping, (SERVICE_STOP_PENDING, PID + 1)], false),
+        (None, vec![stopping, starting], false),
+        (None, vec![stopping, running], false),
+        (None, vec![(0, 0)], false),
+    ] {
+        let clock = Cell::new(Duration::ZERO);
+        let mut n = 0;
+        let result = takeover_stop_window(
+            RollbackWait::Unconnected(observed),
+            || {
+                let sample = samples[n];
+                n += 1;
+                Ok(sample)
+            },
+            || clock.get(),
+            |d| clock.set(clock.get() + d),
+        );
+        ensure!(result.is_ok() == pass && n == samples.len());
+        ensure!(clock.get() == Duration::from_millis(100 * (n - 1) as u64));
+    }
+    // Startup, the host's handshake timeout and retirement share one deadline.
+    for (stop_ms, pass) in [(15000u64, true), (18000, true), (18100, false)] {
+        let clock = Cell::new(Duration::ZERO);
+        let mut polls = 0;
+        let result = takeover_stop_window(
+            RollbackWait::Unconnected(None),
+            || {
+                polls += 1;
+                let ms = clock.get().as_millis() as u64;
+                Ok(if ms >= stop_ms { stopped } else if ms < 500 { starting }
+                    else if ms < 15000 { running } else { pending })
+            },
+            || clock.get(),
+            |d| clock.set(clock.get() + d),
+        );
+        ensure!(result.is_ok() == pass && polls == stop_ms.min(18000) / 100 + 1);
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "preview"))]
+fn check_takeover_wait_stopped() -> Result<()> {
+    use std::cell::Cell;
+    use windows_sys::Win32::System::Services::{SERVICE_PAUSED, SERVICE_RUNNING, SERVICE_START_PENDING};
+
+    const PID: u32 = 4207;
+    let running = (SERVICE_RUNNING, PID);
+    let pending = (SERVICE_STOP_PENDING, PID);
+    let stopped = (SERVICE_STOPPED, 0);
+    ensure!(takeover_stop_window(
+        RollbackWait::Connected(0), || panic!(), || Duration::ZERO, |_| panic!(),
+    ).is_err());
+    for (samples, pass) in [
+        (vec![stopped], true),
+        (vec![running, stopped], true),
+        (vec![pending, pending, stopped], true),
+        (vec![running, running, pending, (SERVICE_STOPPED, PID)], true),
+        (vec![(SERVICE_STOP_PENDING, 0), stopped], true),
+        (vec![running, (SERVICE_STOP_PENDING, 0), pending, stopped], true),
+        (vec![pending, (SERVICE_STOPPED, PID + 1)], true),
+        (vec![(SERVICE_RUNNING, 0)], false),
+        (vec![(SERVICE_RUNNING, PID + 1)], false),
+        (vec![running, (SERVICE_RUNNING, PID + 1)], false),
+        (vec![running, (SERVICE_RUNNING, 0)], false),
+        (vec![pending, (SERVICE_STOP_PENDING, PID + 1)], false),
+        (vec![pending, running], false),
+        (vec![(SERVICE_STOP_PENDING, 0), running], false),
+        (vec![running, (SERVICE_START_PENDING, PID)], false),
+        (vec![(SERVICE_PAUSED, PID)], false),
+        (vec![(0, PID)], false),
+    ] {
+        let clock = Cell::new(Duration::ZERO);
+        let mut n = 0;
+        let result = takeover_stop_window(
+            RollbackWait::Connected(PID),
+            || {
+                let sample = samples[n];
+                n += 1;
+                Ok(sample)
+            },
+            || clock.get(),
+            |d| clock.set(clock.get() + d),
+        );
+        ensure!(result.is_ok() == pass && n == samples.len());
+        ensure!(clock.get() == Duration::from_millis(100 * (n - 1) as u64));
+    }
+    // The deadline includes the terminal read. A service still stopping at
+    // 11 s cannot get another poll, even if it would stop just afterwards.
+    for (stop_ms, read_ms, pass) in [(11000, 0, true), (11000, 1, false), (11001, 0, false)] {
+        let clock = Cell::new(Duration::ZERO);
+        let mut polls = 0;
+        let result = takeover_stop_window(
+            RollbackWait::Connected(PID),
+            || {
+                polls += 1;
+                if clock.get() < Duration::from_millis(stop_ms) {
+                    return Ok(pending);
+                }
+                clock.set(clock.get() + Duration::from_millis(read_ms));
+                Ok(stopped)
+            },
+            || clock.get(),
+            |d| clock.set(clock.get() + d),
+        );
+        ensure!(result.is_ok() == pass && polls == 111);
+    }
+    let clock = Cell::new(Duration::ZERO);
+    let error = takeover_stop_window(
+        RollbackWait::Connected(PID),
+        || if clock.get().is_zero() { Ok(running) } else { bail!("private-marker") },
+        || clock.get(),
+        |d| clock.set(clock.get() + d),
+    ).unwrap_err();
+    ensure!(clock.get() == Duration::from_millis(100));
+    ensure!(error.chain().count() == 1 && !error.to_string().contains("private-marker"));
+    Ok(())
+}
+
+#[cfg(not(feature = "preview"))]
+fn check_takeover() -> Result<()> {
+    use std::cell::Cell;
+    use windows_sys::Win32::System::Services::SERVICE_RUNNING;
+    const A: &str = "{87654321-2345-6789-1234-abcdeffedcba}";
+    const B: &str = "{12345678-2345-6789-1234-abcdeffedcba}";
+    let stopped = (SERVICE_STOPPED, 0, 0);
+    let clear = State::Clear;
+    let pending = State::Pending(Residue::Device);
+    // Synthetic SCM, receipt, adapter and clock only. Conflicts are terminal
+    // even when the next two observations would otherwise have been clear.
+    for (wait, samples, count, pass) in [
+        (false, vec![clear, clear], 2, true),
+        (false, vec![pending, clear, clear], 1, false),
+        (false, vec![clear, pending], 2, false),
+        (true, vec![clear, pending, clear, clear], 4, true),
+        (true, vec![pending; 21], 21, false),
+        (true, vec![State::Changed, clear, clear], 1, false),
+        (true, vec![State::Block, clear, clear], 1, false),
+        (true, vec![State::Busy, clear, clear], 1, false),
+        (true, vec![State::Active, clear, clear], 1, false),
+    ] {
+        let ms = Cell::new(0u64);
+        let mut n = 0;
+        let result = takeover_window(
+            wait, || Ok(stopped), || Ok(Some(A.into())),
+            |saved| {
+                ensure!(saved == Some(A));
+                let state = samples[n];
+                n += 1;
+                Ok(state)
+            },
+            || Duration::from_millis(ms.get()),
+            |d| ms.set(ms.get() + d.as_millis() as u64),
+        );
+        ensure!(result.is_ok() == pass && n == count && ms.get() == 100 * (n - 1) as u64);
+    }
+    // A slow first read leaves either a whole 100 ms interval or no retry.
+    for (first_ms, final_ms, pass) in [(1900, 2000, true), (1901, 1901, false)] {
+        let ms = Cell::new(0u64);
+        let result = takeover_window(
+            false, || Ok(stopped), || Ok(None),
+            |_| {
+                if ms.get() == 0 {
+                    ms.set(first_ms);
+                }
+                Ok(clear)
+            },
+            || Duration::from_millis(ms.get()),
+            |d| ms.set(ms.get() + d.as_millis() as u64),
+        );
+        ensure!(result.is_ok() == pass && ms.get() == final_ms);
+    }
+    // A missing receipt may stay missing. Losing, acquiring or replacing one
+    // during the last adapter read cannot produce a successful release.
+    for (before, after) in [(None, None), (None, Some(A)), (Some(A), None), (Some(A), Some(B))] {
+        let probes = Cell::new(0);
+        let result = takeover_window(
+            true, || Ok(stopped),
+            || Ok((if probes.get() < 2 { before } else { after }).map(str::to_owned)),
+            |saved| {
+                ensure!(saved == before);
+                probes.set(probes.get() + 1);
+                Ok(clear)
+            },
+            || Duration::ZERO, |_| {},
+        );
+        ensure!(probes.get() == 2 && result.is_ok() == (before == after));
+    }
+    for changed in [
+        None,
+        Some((SERVICE_RUNNING, 0, 0)),
+        Some((SERVICE_STOP_PENDING, 0, 0)),
+        Some((SERVICE_STOPPED, 1066, 1)),
+    ] {
+        let probes = Cell::new(0);
+        let result = takeover_window(
+            true,
+            || if probes.get() < 2 { Ok(stopped) } else { changed.context("private-marker") },
+            || Ok(None),
+            |_| { probes.set(probes.get() + 1); Ok(clear) },
+            || Duration::ZERO, |_| {},
+        );
+        let error = result.unwrap_err();
+        ensure!(probes.get() == 2 && error.chain().count() == 1);
+        ensure!(!error.to_string().contains("private-marker"));
+    }
+    for state in [SERVICE_RUNNING, SERVICE_STOP_PENDING, 0] {
+        ensure!(takeover_window(
+            true, || Ok((state, 0, 0)), || panic!(), |_| panic!(),
+            || Duration::ZERO, |_| panic!(),
+        ).is_err());
+    }
+    for unreadable_owner in [true, false] {
+        let error = takeover_window(
+            true, || Ok(stopped),
+            || if unreadable_owner { bail!("private-marker") } else { Ok(None) },
+            |_| bail!("private-marker"), || Duration::ZERO, |_| panic!(),
+        ).unwrap_err();
+        ensure!(error.chain().count() == 1 && !error.to_string().contains("private-marker"));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "preview"))]
 pub(crate) fn offline_check() -> Result<()> {
+    check_retirement()?;
+    check_takeover_wait_stopped()?;
+    check_takeover_wait_unconnected()?;
+    check_takeover()?;
     crate::engine::offline_lifecycle()?;
     use std::cell::Cell;
     use windows_sys::Win32::System::Services::{SERVICE_RUNNING, SERVICE_START_PENDING};

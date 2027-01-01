@@ -29,12 +29,17 @@ const IDLE_RECLAIM_MS: u32 = 4_000;
 struct FrameEvent {
     ready: Signal,
     used: bool,
+    deadline: Option<Instant>,
 }
 impl FrameEvent {
     fn new() -> Result<Self> {
+        Self::new_until(None)
+    }
+    fn new_until(deadline: Option<Instant>) -> Result<Self> {
         Ok(Self {
             ready: Signal::new(true)?,
             used: false,
+            deadline,
         })
     }
     fn begin(&mut self) -> Result<HANDLE> {
@@ -56,6 +61,49 @@ fn partial_ms(first_ms: u32, start: &mut Option<Instant>, now: Instant) -> u32 {
     first_ms
         .min(10_000)
         .saturating_sub(elapsed.as_millis().min(u32::MAX as u128) as u32)
+}
+
+// Windows reserves u32::MAX for an unbounded wait. Round down so an
+// incomplete millisecond never buys another millisecond of blocking I/O.
+fn remaining_ms(end: Instant, now: Instant) -> u32 {
+    end.saturating_duration_since(now)
+        .as_millis()
+        .min(u128::from(INFINITE - 1)) as u32
+}
+
+fn transfer_budget(timeout: u32, deadline: Option<Instant>, now: Instant) -> Result<u32> {
+    let Some(end) = deadline else { return Ok(timeout) };
+    let remaining = remaining_ms(end, now);
+    ensure!(remaining > 0, "服务传输超时");
+    Ok(timeout.min(remaining))
+}
+
+// The clock advances only through the samples below. No handles or waits.
+pub(super) fn check_transfer_budget() -> Result<()> {
+    use std::time::Duration;
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    for ms in [0, 10_000, 45_000, INFINITE] {
+        ensure!(transfer_budget(ms, None, start)? == ms);
+    }
+    let end = Some(at(12_000));
+    ensure!(transfer_budget(45_000, end, start)? == 12_000);
+    ensure!(transfer_budget(10_000, end, start)? == 10_000);
+    ensure!(transfer_budget(INFINITE, end, at(2_500))? == 9_500);
+    // A header and a partially delivered body share the same end instant.
+    let body = transfer_budget(10_000, end, at(9_000))?;
+    ensure!(body == 3_000);
+    let mut began = Some(at(9_000));
+    ensure!(partial_ms(body, &mut began, at(11_000)) == 1_000);
+    ensure!(partial_ms(body, &mut began, at(11_999)) == 1);
+    ensure!(partial_ms(body, &mut began, at(12_000)) == 0);
+    ensure!(transfer_budget(10_000, end, at(11_999))? == 1);
+    ensure!(transfer_budget(INFINITE, end, at(11_999) + Duration::from_micros(500)).is_err());
+    ensure!(transfer_budget(INFINITE, end, at(12_000)).is_err());
+    ensure!(transfer_budget(10_000, end, at(12_001)).is_err());
+    let distant = Some(at(u64::from(INFINITE) + 1));
+    ensure!(transfer_budget(INFINITE, distant, start)? == INFINITE - 1);
+    Ok(())
 }
 
 fn address(token: &str) -> Result<Vec<u16>> {
@@ -207,6 +255,11 @@ impl Channel {
             op.hEvent = event.begin()?;
             let n = u32::try_from(left)?;
             let mut bytes = 0;
+            // Every fragment, including a synchronous one, must fit the
+            // original frame deadline. No operation is pending at this point.
+            if event.deadline.is_some() {
+                limit = transfer_budget(limit, event.deadline, Instant::now())?;
+            }
             let ok = unsafe {
                 if write {
                     WriteFile(h, buf, n, &mut bytes, &mut op)
@@ -219,7 +272,12 @@ impl Channel {
                     unsafe { GetLastError() } == ERROR_IO_PENDING,
                     "服务通道已断开"
                 );
-                self.finish(&mut op, cancel, limit)?
+                // A pending operation must be reaped even if the clock ran
+                // out during submission. A zero wait still goes via finish.
+                let wait_ms = event.deadline.map_or(limit, |end| {
+                    limit.min(remaining_ms(end, Instant::now()))
+                });
+                self.finish(&mut op, cancel, wait_ms)?
             } else {
                 ensure!(
                     unsafe { GetOverlappedResult(h, &op, &mut bytes, 1) } != 0,
@@ -227,11 +285,14 @@ impl Channel {
                 );
                 // A queued frame can complete synchronously, bypassing the
                 // cancellation-first wait in finish(). Respect a pending stop.
-                if limit == INFINITE && !cancel.is_empty() {
+                if (limit == INFINITE || event.deadline.is_some()) && !cancel.is_empty() {
                     ensure!(wait(cancel, 0)?.is_none(), "服务会话已停止");
                 }
                 bytes as usize
             };
+            if let Some(end) = event.deadline {
+                ensure!(Instant::now() < end, "服务传输超时");
+            }
             ensure!(size != 0 && size <= left, "本地传输中止");
             left -= size;
             buf = unsafe { buf.add(size) };
@@ -322,8 +383,16 @@ impl Channel {
     }
 
     pub fn write(&self, data: &[u8], cancel: &[HANDLE]) -> Result<()> {
+        self.write_until(data, cancel, None)
+    }
+    pub(super) fn write_until(
+        &self,
+        data: &[u8],
+        cancel: &[HANDLE],
+        deadline: Option<Instant>,
+    ) -> Result<()> {
         ensure!(!data.is_empty() && data.len() <= MAX_REPLY, "服务消息过大");
-        let mut event = FrameEvent::new()?;
+        let mut event = FrameEvent::new_until(deadline)?;
         // Byte-mode pipe. A small frame fits on the stack and needs only
         // one cancellable transfer. Large frames keep the original path.
         if data.len() <= 124 {
@@ -331,37 +400,54 @@ impl Channel {
             let n = 4 + data.len();
             buf[..4].copy_from_slice(&(data.len() as u32).to_le_bytes());
             buf[4..n].copy_from_slice(data);
-            return self.transfer(&mut event, buf.as_mut_ptr(), n, true, cancel, 10000);
+            let timeout = transfer_budget(10_000, deadline, Instant::now())?;
+            return self.transfer(&mut event, buf.as_mut_ptr(), n, true, cancel, timeout);
         }
         for b in [&(data.len() as u32).to_le_bytes()[..], data] {
+            let timeout = transfer_budget(10_000, deadline, Instant::now())?;
             self.transfer(
                 &mut event,
                 b.as_ptr().cast_mut(),
                 b.len(),
                 true,
                 cancel,
-                10000,
+                timeout,
             )?;
         }
         Ok(())
     }
     pub fn read(&self, cap: usize, cancel: &[HANDLE], first_ms: u32) -> Result<Vec<u8>> {
-        let mut event = FrameEvent::new()?;
+        self.read_until(cap, cancel, first_ms, None)
+    }
+    pub(super) fn read_until(
+        &self,
+        cap: usize,
+        cancel: &[HANDLE],
+        first_ms: u32,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<u8>> {
+        let mut event = FrameEvent::new_until(deadline)?;
         let mut header = [0u8; 4];
-        self.transfer(&mut event, header.as_mut_ptr(), 4, false, cancel, first_ms)?;
+        let timeout = transfer_budget(first_ms, deadline, Instant::now())?;
+        self.transfer(&mut event, header.as_mut_ptr(), 4, false, cancel, timeout)?;
         let n = u32::from_le_bytes(header) as usize;
         ensure!(n != 0 && n <= cap, "本地消息大小错误");
         let mut buf = Vec::new();
         buf.try_reserve_exact(n)
             .map_err(|_| anyhow::anyhow!("服务内存不足"))?;
         buf.resize(n, 0u8);
-        self.transfer(&mut event, buf.as_mut_ptr(), n, false, cancel, 10000)?;
+        let timeout = transfer_budget(10_000, deadline, Instant::now())?;
+        self.transfer(&mut event, buf.as_mut_ptr(), n, false, cancel, timeout)?;
         Ok(buf)
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frame_budget_uses_one_absolute_deadline() {
+        check_transfer_budget().unwrap();
+    }
     #[test]
     fn startup_requires_a_live_quiet_peer_without_reading_its_data() {
         let token = crate::engine::random_secret().unwrap();

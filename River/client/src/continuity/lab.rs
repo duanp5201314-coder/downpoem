@@ -78,6 +78,7 @@ pub(super) fn check()->Result<()> {
     ensure!(!boot.login_tun && serde_json::to_value(&boot)?.get("login_tun").is_none());
     let limit=Duration::from_secs(4);
     run_session(&path,&file).context("owner session")?;
+    delayed_owner(&path,&file).context("delayed receipt")?;
     unresponsive_owner(&path,&file).context("exit timeout")?;
     ended_worker(&path,&file).context("worker exit")?;
     child::check_reply_timeout()?;
@@ -134,6 +135,11 @@ fn linked_desktop(boot:Boot)->Result<()> {
         let client=Link::connect(Wake::for_host(||{}));
         let link=client.link.as_ref().context("link")?;
         let before=Instant::now();
+        if boot.uri {
+            ensure!(link.session_notifier()(crate::platform::SHUTDOWN_WAIT_MS));
+            ensure!(link.cleanup_confirmed() && before.elapsed() >= Duration::from_millis(2000));
+            return Ok(());
+        }
         link.end_notifier()();
         ensure!(before.elapsed().as_millis()>=u128::from(crate::worker::END_BUDGET_MS-50));
         ensure!(!link.cleanup_confirmed());
@@ -195,7 +201,8 @@ fn run_session(path:&Path,lock:&File)->Result<()> {
     let mut attempts=0;
     let mut final_peer=None;
     let mut settled=false;
-    let finish=owner::supervise(session,|body,state|{
+    let finish=owner::supervise(session,|kind,body,state|{
+        ensure!(kind==UPGRADE);
         attempts+=1;
         let mode=match body { b"reject"=>REJECT,b"admit"=>LINK,_=>anyhow::bail!("unexpected request") };
         let mut next=open(mode,&boot.next())?;
@@ -227,12 +234,27 @@ fn ended_worker(path:&Path,lock:&File)->Result<()> {
     drop(owner::WorkerGuard(tx.clone()));
     let session=owner::Session{desktop,hash:String::new(),worker,wake,tx,rx,
         state:owner::Snapshot::default(),confirm_restart:false};
-    ensure!(owner::supervise(session,|_,_|anyhow::bail!("unexpected upgrade"),
+    ensure!(owner::supervise(session,|_,_,_|anyhow::bail!("unexpected upgrade"),
         |_,_,_|anyhow::bail!("unexpected reopen"),|_|anyhow::bail!("unexpected commit"))?.is_none());
     ensure!(crate::signal::wait(&[peer.as_raw_handle()],5000)?.is_some());
     let mut code=0;
     // SAFETY: the duplicate process handle is held through this check.
     ensure!(unsafe{GetExitCodeProcess(peer.as_raw_handle(),&mut code)}!=0 && code==0);
+    Ok(())
+}
+
+// A synthetic peer outlives the old 1.8 s wait. No real worker, registry,
+// controller, adapter, service or Windows session is involved.
+fn delayed_owner(path:&Path,lock:&File)->Result<()> {
+    let boot=Boot::initial(lock,true,true,true);
+    let mut peer=owner::Desktop::open(path,LINK,&boot,Duration::from_secs(4))?;
+    peer.begin(&mut owner::Snapshot::default())?;
+    let (k,body)=recv(peer.out())?;
+    ensure!(k==EXIT && body==EXIT_RECEIPT);
+    thread::sleep(Duration::from_millis(2150));
+    send(&mut peer.input,EXIT,EXIT_RECEIPT)?;
+    ensure!(crate::signal::wait(&[peer.child.as_raw_handle()],5000)?.is_some());
+    ensure!(peer.child.wait()?.success() && peer.out().read(&mut [0u8;1])?==0);
     Ok(())
 }
 

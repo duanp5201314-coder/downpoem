@@ -31,7 +31,7 @@ fn owner_path(image:&Path,desktop:&Path)->bool {
         && image.file_name()==desktop.file_name()
 }
 
-fn owner_lock(boot:&Boot, expected:&Path) -> Result<File> {
+fn owner_lock(boot:&Boot, expected:&Path) -> Result<(File,Option<PathBuf>)> {
     use std::os::windows::io::{OwnedHandle,FromRawHandle};
     use windows_sys::Win32::{Foundation::{DuplicateHandle,DUPLICATE_SAME_ACCESS},
         Storage::FileSystem::GetFinalPathNameByHandleW,
@@ -47,7 +47,15 @@ fn owner_lock(boot:&Boot, expected:&Path) -> Result<File> {
     let mut len=image.len() as u32;
     ensure!(unsafe{QueryFullProcessImageNameW(process.as_raw_handle(),0,image.as_mut_ptr(),&mut len)}!=0);
     let image=PathBuf::from(String::from_utf16(&image[..len as usize])?);
-    ensure!(owner_path(&image,&std::env::current_exe()?));
+    let current=std::env::current_exe()?;
+    let source = if boot.receiving_v1.is_some() {
+        ensure!(direct::guest_allowed(boot));
+        crate::release_update::cross::trusted_predecessor(&image,&current)?;
+        Some(image.parent().context("原目录")?.join("runtime").join("mihomo.exe"))
+    } else {
+        ensure!(owner_path(&image,&current));
+        None
+    };
     let mut handle=std::ptr::null_mut();
     ensure!(unsafe{DuplicateHandle(process.as_raw_handle(),boot.lock as _,GetCurrentProcess(),
         &mut handle,0,0,DUPLICATE_SAME_ACCESS)}!=0);
@@ -58,10 +66,10 @@ fn owner_lock(boot:&Boot, expected:&Path) -> Result<File> {
     ensure!(n!=0 && n<name.len());
     let path=String::from_utf16(&name[..n])?;
     ensure!(path.strip_prefix(r"\\?\").unwrap_or(&path).eq_ignore_ascii_case(expected.to_str().context("lock")?));
-    Ok(file)
+    Ok((file,source))
 }
 
-pub(super) fn hello(expected:&Path) -> Result<Boot> {
+pub(super) fn handshake(expected:&Path) -> Result<(Boot,Option<PathBuf>)> {
     let pid=pipe_owner()?;
     let (kind,bytes)=recv(&mut io::stdin().lock())?;
     ensure!(kind==HELLO && bytes.len()<1024);
@@ -69,8 +77,15 @@ pub(super) fn hello(expected:&Path) -> Result<Boot> {
     ensure!(boot.protocol==PROTOCOL && pid==boot.pid);
     // Verify the sending process holds this user's exact library guard.
     // It owns the handle throughout all desktop generations.
-    let guard=owner_lock(&boot,expected)?;
+    let (guard,source)=owner_lock(&boot,expected)?;
     drop(guard);
+    Ok((boot,source))
+}
+
+#[cfg(not(feature="preview"))]
+pub(super) fn hello(expected:&Path) -> Result<Boot> {
+    let (boot,source)=handshake(expected)?;
+    ensure!(source.is_none());
     Ok(boot)
 }
 
@@ -244,13 +259,19 @@ impl Link {
         if self.transport.open() {let _=self.tx.send(Out::Control(CANCEL,vec![]));}
     }
     pub(crate) fn end_notifier(&self)->Box<dyn FnOnce()> {
+        let notify=self.session_notifier();
+        Box::new(move||{ let _=notify(crate::worker::END_BUDGET_MS); })
+    }
+    pub(crate) fn session_notifier(&self)->crate::worker::EndNotice {
         let (state,tx)=(self.transport.clone(),self.tx.clone());
-        Box::new(move||{
-            if state.transition(EXITING) && tx.send(Out::Control(EXIT,EXIT_RECEIPT.to_vec())).is_ok() {
-                if let Some(s)=&state.finished {
-                    let _=crate::signal::wait(&[s.raw()],crate::worker::END_BUDGET_MS);
-                }
+        Box::new(move|ms|{
+            if !state.transition(EXITING) || tx.send(Out::Control(EXIT,EXIT_RECEIPT.to_vec())).is_err() {
+                return false;
             }
+            if let Some(s)=&state.finished {
+                let _=crate::signal::wait(&[s.raw()],ms);
+            }
+            state.phase.load(Ordering::Acquire)==EXITED
         })
     }
     #[cfg(not(feature="preview"))]
@@ -270,6 +291,16 @@ impl Link {
                 Err("未确认网络进程的切换结果，已保留更新记录和备份。请关闭此窗口，勿强行结束后台进程。".into())
             }
         }
+    }
+    pub(super) fn switch_directory(&self,request:&DirectoryRequest)->Result<bool,String> {
+        let Ok(body)=request.encode() else {return Ok(false);};
+        if !self.transport.open() || self.tx.send(Out::Control(CROSS,body)).is_err() {
+            return Ok(false);
+        }
+        if !self.answer(ACCEPT,Duration::from_secs(45))? {return Ok(false);}
+        self.transport.transition(RETIRED);
+        let _=self.tx.send(Out::Control(REPLACED,vec![]));
+        Ok(true)
     }
     pub(crate) fn handover(&self, manifest:&str)->Result<bool,String> {
         if !self.transport.open() || self.tx.send(Out::Control(UPGRADE,manifest.as_bytes().to_vec())).is_err(){return Ok(false);}
@@ -324,10 +355,18 @@ pub(crate) fn run()->Result<(),String> {
     let invalid="缺少可信的网络进程，未打开用户配置。";
     let expected=PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(invalid)?)
         .join("RiverMihomo").join("library-016.lock");
-    let boot=hello(&expected).map_err(|_|invalid)?;
+    let (boot,source)=handshake(&expected).map_err(|_|invalid)?;
     let owner=Instance::for_desktop()?;
     let dir=profiles::data_dir().map_err(|e|e.to_string())?;
+    let saved=if source.is_some() {
+        profiles::Library::pin_for_handover(&dir).map_err(|_|invalid)?
+    } else { None };
     let lib=profiles::Library::open_desktop(&dir).map_err(|e|e.to_string())?;
+    if let Some(expected)=&boot.receiving_v1 {
+        if &library_id(&lib).map_err(|_|invalid)?!=expected {
+            return Err("两端的配置或订阅不一致，已取消交接。".into());
+        }
+    }
     let mut events=native::event_loop()?;
     let mut reserved = if boot.resume || boot.after_update {
         Some(native::prepare_desktop(&events)?)
@@ -335,6 +374,7 @@ pub(crate) fn run()->Result<(),String> {
     // No worker, tray, proxy or configuration changes before admission.
     send(&mut io::stdout().lock(),READY,&PROTOCOL.to_le_bytes()).map_err(|_|invalid)?;
     let (mut kind,mut data)=recv(&mut io::stdin().lock()).map_err(|_|invalid)?;
+    if source.is_some() && kind!=PREPARE {return Err(invalid.into());}
     if kind==PREPARE && boot.resume {
         let _:owner::Snapshot=serde_json::from_slice(&data).map_err(|_|invalid)?;
         send(&mut io::stdout().lock(),ARMED,&PROTOCOL.to_le_bytes()).map_err(|_|invalid)?;
@@ -343,11 +383,25 @@ pub(crate) fn run()->Result<(),String> {
     if kind!=BEGIN {return Err(invalid.into());}
     let snapshot:owner::Snapshot=serde_json::from_slice(&data).map_err(|_|invalid)?;
     let wake=Wake::new();
+    if source.is_some() {
+        // Re-read after the old window has retired. An external edit must
+        // return the desktop to the original directory, never be overwritten.
+        let latest=profiles::Library::open_desktop(&dir).map_err(|_|invalid)?;
+        if Some(&library_id(&latest).map_err(|_|invalid)?)!=boot.receiving_v1.as_ref() {
+            return Err(invalid.into());
+        }
+    }
     let worker=Link::connect(wake.clone());
-    let mut app=River::with_worker(dir,lib,wake,worker);
+    if source.is_some() {
+        if let Some(link)=&worker.link {link.report_frame.set(true);}
+    }
+    let mut app=River::with_worker(dir,lib,wake,worker,boot.resume && snapshot.active());
+    drop(saved);
     app.enable_release_checks();
+    app.directory_session(boot.directory_v1,source);
     if boot.resume {
         snapshot.attach(&mut app);
+        app.resume_deferred_import();
     } else if boot.login_tun && !boot.after_update && !boot.uri && !boot.silent {
         app.arm_login_tun(std::time::Instant::now());
     } else if app.lib.auto_start_core && !boot.after_update {
@@ -363,6 +417,18 @@ pub(crate) fn run()->Result<(),String> {
     }
     loop {
         native::open_prepared(&mut events,&mut app,&owner,reserved.take())?;
+        if let Some(request)=app.take_directory_request() {
+            // A lost reply is ambiguous. Retire this window without EXIT;
+            // the owner will activate the admitted peer or reopen the source.
+            if let Some(link)=&app.worker.link {
+                match link.switch_directory(&request) {
+                    Ok(true)|Err(_)=>return Ok(()),
+                    Ok(false)=>{}
+                }
+            }
+            app.update_failed("跨目录交接未完成。请核对完整包、版本、签名及已保存配置。原会话未被主动停止。".into());
+            continue;
+        }
         if let Some(plan)=app.take_release_update() {
             if app.running {
                 let live=plan.install_live().and_then(|plan|{

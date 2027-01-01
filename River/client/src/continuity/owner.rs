@@ -1,27 +1,73 @@
 use super::*;
 use crate::{local_file::Input, platform::ProxyState, tunnel::ServiceCaps};
 use std::process::ChildStdout;
+use crate::takeover::{Recovery, Status as TransferStatus};
 
 // The copy for the next window has no API credentials, profile, subscription,
 // raw connection list or web UI key. Those do not belong in a handover.
 #[derive(Serialize,Deserialize,Default)]
 pub(super) struct Snapshot {
     ready:Option<(String,String,bool)>,
+    #[serde(default, skip_serializing_if="std::ops::Not::not")]
+    launching:bool,
     caps:Option<ServiceCaps>,
     proxy:Option<ProxyState>,
     #[serde(skip)]
     since:Option<Instant>,
     elapsed:u64,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    transfer: Option<TransferStatus>,
+    // Kept only until the receiving window has drawn its first frame.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    expected_library: Option<String>,
+}
+// Compare the actual session, not just the label displayed on the window.
+// Reconnecting the same profile and port must invalidate an old admission.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Admission {
+    since: Instant,
+    pub(super) tun: bool,
+    proxy: ProxyState,
 }
 impl Snapshot {
+    pub(super) fn active(&self)->bool { self.ready.is_some() || self.launching || self.transfer_pending() }
+    // A window may disappear after a Start was queued and before the
+    // corresponding Activity notice. Never lose a live worker simply
+    // because two attempts to reopen the desktop both failed.
+    fn recovery_guard(&mut self,worker:&Worker)->bool {
+        while let Ok(event)=worker.rx.try_recv() {self.observe(&event);}
+        self.active() || matches!(self.proxy,Some(ProxyState::On|ProxyState::RestorePending))
+            || matches!(self.transfer,Some(TransferStatus::Failed(Recovery::Uncertain)))
+    }
+    pub(super) fn admission(&self) -> Option<Admission> {
+        let tun = self.ready.as_ref()?.2;
+        if self.launching || self.transfer_pending() || matches!(self.transfer, Some(TransferStatus::Failed(Recovery::Uncertain)))
+            || self.proxy == Some(ProxyState::RestorePending) || (tun && self.caps.is_none()) {
+            return None;
+        }
+        Some(Admission { since: self.since?, tun, proxy:self.proxy.unwrap_or(ProxyState::Off) })
+    }
     pub(super) fn observe(&mut self,event:&Event) {
         match event {
+            // Never forward a confirmation token or a probe message to a
+            // replacement desktop. The existing worker owns any live attempt.
+            Event::Takeover(status @ (TransferStatus::Rechecking | TransferStatus::Releasing | TransferStatus::Starting
+                | TransferStatus::Verifying | TransferStatus::Recovering | TransferStatus::Connected
+                | TransferStatus::Failed(Recovery::Uncertain))) => self.transfer=Some(status.clone()),
+            Event::Takeover(TransferStatus::Failed(_)) => self.transfer=None,
+            Event::Takeover(TransferStatus::Blocked(_)) if matches!(self.transfer, Some(TransferStatus::Rechecking)) =>
+                self.transfer=None,
+            Event::Done if self.transfer_pending() =>
+                self.transfer=Some(TransferStatus::Failed(Recovery::Uncertain)),
+            Event::StartFailed(..)|Event::StartCancelled=>self.launching=false,
             Event::Ready(v,m,t)=>{
+                self.launching=false;
+                if !self.transfer_pending() { self.transfer=None; }
                 self.ready=Some((v.clone(),m.clone(),*t));
                 self.since=Some(Instant::now());
                 self.caps=None;
             }
-            Event::Stopped(p)=>{*self=Self{proxy:Some(*p),..Default::default()};}
+            Event::Stopped(p)=>{*self=Self{proxy:Some(*p),launching:self.launching,..Default::default()};}
             Event::Proxy(p)=>self.proxy=Some(*p),
             Event::TunCaps(c)=>self.caps=Some(*c),
             Event::Reloaded(m,_) | Event::Mode(m)=>{
@@ -36,26 +82,100 @@ impl Snapshot {
             _=>{}
         }
     }
+    fn transfer_pending(&self) -> bool {
+        matches!(self.transfer, Some(TransferStatus::Rechecking | TransferStatus::Releasing | TransferStatus::Starting
+            | TransferStatus::Verifying | TransferStatus::Recovering))
+    }
     pub(super) fn attach(self,app:&mut crate::app::River){
+        // A former window may have minimized while the owner was idle.
+        app.worker.send(Command::Foreground(true,0));
         if let Some((v,m,t))=self.ready {
             app.handle(Event::Ready(v,m,t));
             app.start_time=Instant::now().checked_sub(Duration::from_secs(self.elapsed));
             if let Some(c)=self.caps {app.handle(Event::TunCaps(c));}
-            app.worker.send(Command::Foreground(true,0));
             app.worker.send(Command::WatchTraffic(crate::meter::Source::Core,0));
             app.worker.send(Command::WatchGroups(true));
             app.command(Command::Refresh);
-            app.note("已接管原网络会话，内核未重启。",false);
+            if self.expected_library.as_ref().is_some_and(|id| library_id(&app.lib).as_ref().ok()!=Some(id)) {
+                app.note("恢复窗口时发现配置库已变更，内核仍在运行。请先核对当前配置和订阅。",true);
+            } else {
+                app.note("已接管原网络会话，内核未重启。",false);
+            }
         }
         if let Some(p)=self.proxy {app.handle(Event::Proxy(p));}
+        if let Some(status)=self.transfer {app.resume_transfer(status);}
+        if self.launching { app.busy=true; }
         app.sync_tray();
     }
+}
+
+#[cfg(not(feature="preview"))]
+pub(super) fn check_transfer_resume() -> Result<()> {
+    use crate::app::River;
+    let (probe,_command)=Worker::disconnected();
+    let mut guarded=Snapshot::default();
+    ensure!(!guarded.recovery_guard(&probe));
+    guarded.launching=true;
+    ensure!(guarded.recovery_guard(&probe));
+    guarded.observe(&Event::Stopped(ProxyState::Off));
+    ensure!(guarded.recovery_guard(&probe));
+    guarded.observe(&Event::StartCancelled);
+    ensure!(!guarded.recovery_guard(&probe));
+    guarded.observe(&Event::Takeover(TransferStatus::Rechecking));
+    ensure!(guarded.recovery_guard(&probe));
+    guarded.observe(&Event::Takeover(TransferStatus::Blocked("fixture".into())));
+    ensure!(!guarded.recovery_guard(&probe));
+    probe.events.send(Event::Ready("lab".into(),"global".into(),false)).map_err(|_|anyhow::anyhow!("fixture"))?;
+    ensure!(guarded.recovery_guard(&probe) && guarded.active());
+    guarded.observe(&Event::Stopped(ProxyState::Off));
+    ensure!(!guarded.recovery_guard(&probe));
+    let (mut changed,_)=River::offline_display(&egui::Context::default());
+    let mut prior=Snapshot::default();
+    prior.observe(&Event::Ready("lab".into(),"global".into(),false));
+    prior.expected_library=Some(library_id(&changed.lib)?);
+    changed.lib.port=changed.lib.port.wrapping_add(1);
+    prior.attach(&mut changed);
+    ensure!(changed.running && changed.startup_error().is_some_and(|e|e.contains("配置库已变更")));
+    let mut snap=Snapshot::default();
+    snap.observe(&Event::Takeover(TransferStatus::Eligible(37)));
+    snap.observe(&Event::Takeover(TransferStatus::Blocked("private-marker".into())));
+    let base=serde_json::to_value(&snap)?;
+    ensure!(base.get("transfer").is_none());
+    let mut snap:Snapshot=serde_json::from_value(base)?;
+    snap.observe(&Event::Takeover(TransferStatus::Rechecking));
+    ensure!(snap.transfer_pending());
+    let mut queued:Snapshot=serde_json::from_slice(&serde_json::to_vec(&snap)?)?;
+    queued.observe(&Event::Takeover(TransferStatus::Blocked("changed".into())));
+    queued.observe(&Event::Done);
+    ensure!(queued.transfer.is_none());
+    let restored:Snapshot=serde_json::from_slice(&serde_json::to_vec(&snap)?)?;
+    let (mut app,commands)=River::offline_display(&egui::Context::default());
+    restored.attach(&mut app);
+    ensure!(matches!(commands.try_recv(),Ok(Command::Foreground(true,0))));
+    ensure!(commands.try_recv().is_err() && app.busy && !app.running);
+    app.handle(Event::Takeover(TransferStatus::Releasing));
+    snap.observe(&Event::Takeover(TransferStatus::Releasing));
+    app.handle(Event::Takeover(TransferStatus::Failed(Recovery::Restored)));
+    app.handle(Event::Done);
+    ensure!(!app.busy && commands.try_recv().is_err());
+    snap.observe(&Event::Done);
+    ensure!(matches!(snap.transfer,Some(TransferStatus::Failed(Recovery::Uncertain))));
+    let (mut app,commands)=River::offline_display(&egui::Context::default());
+    let restored:Snapshot=serde_json::from_slice(&serde_json::to_vec(&snap)?)?;
+    restored.attach(&mut app);
+    ensure!(matches!(commands.try_recv(),Ok(Command::Foreground(true,0))));
+    ensure!(!app.busy && !app.running && app.transfer.is_some() && commands.try_recv().is_err());
+    snap.observe(&Event::Takeover(TransferStatus::Failed(Recovery::Restored)));
+    ensure!(snap.transfer.is_none());
+    Ok(())
 }
 
 pub(super) struct Desktop {
     pub(super) input:ChildStdin,
     pub(super) child:Child,
     pub(super) output:Option<ChildStdout>,
+    can_cross:bool,
+    pub(super) direct:Option<(crate::release_update::cross::Pins, Admission, String)>,
 }
 
 pub(super) enum Notice {
@@ -73,7 +193,7 @@ impl Drop for WorkerGuard {
 }
 
 impl Desktop {
-    // No shell, URI or path supplied by a peer. Only the exact pinned desktop
+    // No shell, URI or caller-defined arguments. Only the exact pinned desktop
     // image, and an immutable protocol selector, may be launched here.
     pub(super) fn open(path:&Path,mode:&str,boot:&Boot,limit:Duration)->Result<Self>{
         let mut child=Process::new(path)
@@ -99,11 +219,21 @@ impl Desktop {
                 anyhow::bail!("桌面未就绪")
             }
         };
-        Ok(Self{input,child,output:Some(output)})
+        let can_cross=boot.directory_v1 && !boot.resume && boot.receiving_v1.is_none();
+        Ok(Self{input,child,output:Some(output),direct:None,can_cross})
     }
     // A successful process creation alone is not a handover. Confirm the new
     // desktop can decode the snapshot while the previous desktop can roll back.
     pub(super) fn arm(&mut self,state:&Snapshot)->Result<()> {
+        let result=self.prepare_snapshot(state);
+        // Only an unadmitted child that we spawned and have never sent
+        // BEGIN can be discarded. It may still hold the duplicated lock.
+        if result.is_err() && matches!(self.child.try_wait(),Ok(None)) && self.child.kill().is_ok() {
+            let _=self.child.wait();
+        }
+        result
+    }
+    fn prepare_snapshot(&mut self,state:&Snapshot)->Result<()> {
         let mut output=self.output.take().context("窗口已接管")?;
         send(&mut self.input,PREPARE,&serde_json::to_vec(state)?)?;
         let (tx,rx)=mpsc::sync_channel(1);
@@ -117,6 +247,11 @@ impl Desktop {
         Ok(())
     }
     pub(super) fn begin(&mut self,state:&mut Snapshot)->Result<()> {
+        if let Some((pins, stamp, _)) = &self.direct {
+            pins.recheck()?;
+            ensure!(state.admission() == Some(*stamp) && !shutting_down());
+            ensure!(self.child.try_wait()?.is_none());
+        }
         state.elapsed=state.since.map(|i|i.elapsed().as_secs()).unwrap_or(0);
         send(&mut self.input,BEGIN,&serde_json::to_vec(state)?)
     }
@@ -195,17 +330,22 @@ impl Drop for Binding {
 fn event(dst:&mut ChildStdin,e:&Event)->Result<()> {
     send(dst,EVENT,&worker_wire::encode_event(e)?)
 }
-pub(super) fn dispatch(worker:&Worker,scope:&mut Binding,wake:&Wake,body:&[u8],dst:&mut ChildStdin)->Result<bool> {
+#[derive(Default)]
+pub(super) struct Queued { progress:bool, transfer:bool, start:bool }
+
+pub(super) fn dispatch(worker:&Worker,scope:&mut Binding,wake:&Wake,body:&[u8],dst:&mut ChildStdin)->Result<Queued> {
     let mut cmd=worker_wire::decode_command(body)?;
     ensure!(!matches!(cmd,Command::Quit));
-    let start=matches!(cmd,Command::Start{tun:true,..});
+    let transfer=matches!(cmd,Command::Takeover{action:crate::takeover::Action::Confirm(_),..});
+    let start=matches!(cmd,Command::Start{..});
+    let progress=transfer || matches!(cmd,Command::Start{tun:true,..});
     if scope.scope.bind(&mut cmd,&worker.events,wake,&scope.current).is_err(){
         event(dst,&Event::Error("操作对象已经失效，请重新获取。".into()))?;
         event(dst,&Event::Done)?;
-        return Ok(false)
+        return Ok(Queued::default())
     }
     ensure!(worker.send(cmd));
-    Ok(start)
+    Ok(Queued{progress,transfer,start})
 }
 
 #[cfg(not(feature="preview"))]
@@ -219,9 +359,13 @@ pub(super) fn run(dir:PathBuf,boot:Boot)->Result<Option<Desktop>> {
     // The only production worker. Its job handles, TUN session and Proxy live
     // for the entire session, outside all generations of desktop windows.
     let worker=Worker::monitored(dir,wake.clone(),WorkerGuard(tx.clone()));
-    let session=Session{desktop,hash,worker,wake,tx,rx,state:Snapshot::default(),
+    let session=Session{desktop,hash:hash.clone(),worker,wake,tx,rx,state:Snapshot::default(),
         confirm_restart:boot.after_update && crate::release_update::awaiting_restart()};
-    supervise(session, |body,state| candidate(&path,body,&boot,state),
+    supervise(session, |kind,body,state| match kind {
+            CROSS=>direct::stage(&path,&hash,&boot,body,state,DESKTOP),
+            UPGRADE=>candidate(&path,body,&boot,state),
+            _=>anyhow::bail!("不支持的交接请求"),
+        },
         |hash,attempts,active| recover(&path,hash,&boot,attempts,active),
         |hash| crate::release_update::recover_owner(&path,hash))
 }
@@ -241,7 +385,7 @@ pub(super) struct Session {
 // Only the launcher and the worker implementation differ.
 pub(super) fn supervise(
     session:Session,
-    mut stage:impl FnMut(&[u8],&Snapshot)->Result<(Desktop,String)>,
+    mut stage:impl FnMut(u8,&[u8],&Snapshot)->Result<(Desktop,String)>,
     mut reopen:impl FnMut(&str,&mut usize,bool)->Result<Desktop>,
     mut settle:impl FnMut(&str)->Result<()>,
 )->Result<Option<Desktop>> {
@@ -252,12 +396,12 @@ pub(super) fn supervise(
     'session:loop {
         epoch+=1;
         let mut scope=Binding::default();
-        if desktop.begin(&mut state).and_then(|_|desktop.listen(epoch,tx.clone())).is_err() {
+        if desktop.listen(epoch,tx.clone()).and_then(|_|desktop.begin(&mut state)).is_err() {
             // The candidate failed between admission and activation. Never
             // drop the running worker just because its window went away.
             drop(desktop);
             if shutting_down() { return Ok(None); }
-            desktop=reopen(&hash,&mut recovery,state.ready.is_some())?;
+            desktop=reopen(&hash,&mut recovery,state.recovery_guard(&worker))?;
             continue;
         }
         if warn_pending {
@@ -266,7 +410,7 @@ pub(super) fn supervise(
         }
         let mut tracking=false;
         let mut previous=(false,0u16);
-        let mut standby=None;
+        let mut standby:Option<(Desktop,String)>=None;
         'connected:loop {
             let notice=if tracking {
                 let sample=worker.launch.display_sample();
@@ -299,6 +443,12 @@ pub(super) fn supervise(
                     }
                 }
                 Notice::Message(id,(k,body)) if id==epoch=>{
+                    // ACCEPT commits the direct handover. A late EXIT from
+                    // the retired desktop must never stop the network owner.
+                    if standby.as_ref().is_some_and(|(peer,_)|peer.direct.is_some()) {
+                        if k==REPLACED { break; }
+                        continue;
+                    }
                     if k==EXIT {
                         // Confirm completion of the worker's cleanup attempt,
                         // not success of any external proxy/service operation.
@@ -314,12 +464,19 @@ pub(super) fn supervise(
                     }
                     match k {
                         PAINTED if body.is_empty()=>{
+                            state.expected_library=None;
                             #[cfg(not(feature="preview"))]
                             if confirm_restart { crate::release_update::restart_ready(); }
                         }
                         ACTION=>{
                             match dispatch(&worker,&mut scope,&wake,&body,&mut desktop.input) {
-                                Ok(start)=>tracking|=start,
+                                Ok(Queued{progress,transfer,start})=>{
+                                tracking|=progress;
+                                state.launching|=start;
+                                // Record the queued attempt before any window can be
+                                // replaced, even if worker-side revalidation is slow.
+                                if transfer {state.observe(&Event::Takeover(TransferStatus::Rechecking));}
+                            }
                                 Err(_)=>{
                                     let _=event(&mut desktop.input,&Event::Error("桌面与网络进程不兼容，请在方便时重新启动 River。".into()));
                                     let _=event(&mut desktop.input,&Event::Done);
@@ -328,14 +485,33 @@ pub(super) fn supervise(
                         }
                         CANCEL=>{worker.launch.cancel();}
                         ABORT_INSPECT=>scope.scope.cancel(),
-                        RELEASE if state.ready.is_none() && !matches!(state.proxy,Some(ProxyState::On|ProxyState::RestorePending))=>{
+                        RELEASE if desktop.direct.is_none() && !state.active() && !matches!(state.proxy,Some(ProxyState::On|ProxyState::RestorePending))=>{
                             drop(worker);
                             return Ok(Some(desktop))
                         }
                         RELEASE=>{let _=send(&mut desktop.input,REFUSE,&[]);}
-                        UPGRADE=>{
-                            if state.ready.is_some() && !tracking && state.proxy!=Some(ProxyState::RestorePending) {
-                                standby=stage(&body,&state).ok();
+                        UPGRADE|CROSS=>{
+                            if desktop.direct.is_none() && (k!=CROSS || desktop.can_cross)
+                                && state.ready.is_some() && !tracking && !state.launching && !state.transfer_pending()
+                                && state.proxy!=Some(ProxyState::RestorePending) && !shutting_down() {
+                                standby=stage(k,&body,&state).ok();
+                            }
+                            if k == CROSS && standby.is_some() {
+                                // The worker keeps running during validation. Reconcile events
+                                // before approving a change, including a late Stop or reconnect.
+                                while let Ok(mut e)=worker.rx.try_recv() {
+                                    state.observe(&e);
+                                    if scope.scope.observe(&mut e) && event(&mut desktop.input,&e).is_err() {
+                                        drop(standby.take());
+                                        break 'connected;
+                                    }
+                                }
+                                let valid=standby.as_mut().is_some_and(|(peer,_)| {
+                                    peer.direct.as_ref().is_some_and(|(pins,stamp,_)| {
+                                        state.admission()==Some(*stamp) && pins.recheck().is_ok()
+                                    }) && matches!(peer.child.try_wait(),Ok(None)) && !shutting_down()
+                                });
+                                if !valid { drop(standby.take()); }
                             }
                             let result=if standby.is_some(){ACCEPT}else{REFUSE};
                             if send(&mut desktop.input,result,&[]).is_err(){
@@ -374,12 +550,13 @@ pub(super) fn supervise(
         if let Some((next,next_hash))=standby {
             // The old UI may have exited between ACCEPT and archiving
             // pending. Only the owner knows this candidate was admitted.
-            warn_pending=settle(&next_hash).is_err();
+            warn_pending=next.direct.is_none() && settle(&next_hash).is_err();
+            state.expected_library=next.direct.as_ref().map(|(_,_,id)|id.clone());
             desktop=next;
             hash=next_hash;
             recovery=0;
         } else {
-            desktop=reopen(&hash,&mut recovery,state.ready.is_some())?;
+            desktop=reopen(&hash,&mut recovery,state.recovery_guard(&worker))?;
         }
         while let Ok(e)=worker.rx.try_recv(){state.observe(&e);}
         continue 'session;

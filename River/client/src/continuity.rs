@@ -1,6 +1,13 @@
 //! One ordinary-user network owner, replaceable desktop processes.
 //! A desktop inherits two anonymous pipe ends, never a socket, credential,
-//! public command endpoint or the authority to nominate an executable path.
+//! public command endpoint or authority to start an unverified executable.
+//! A directory switch goes back to the same owner; no relay or new worker.
+mod direct;
+pub(crate) use direct::{DirectoryRequest, library_id};
+#[cfg(not(feature="preview"))]
+mod cross_lab;
+#[cfg(not(feature="preview"))]
+pub(crate) fn cross_check(mode:&str)->Result<()> { cross_lab::check(mode) }
 mod child;
 mod owner;
 #[cfg(not(feature="preview"))]
@@ -39,6 +46,7 @@ const REPLACED: u8 = 14;
 const PREPARE:u8=15;
 const ARMED:u8=16;
 const PAINTED:u8=17;
+const CROSS:u8=18;
 type Frame = (u8, Vec<u8>);
 
 fn send(w: &mut impl Write, tag: u8, data: &[u8]) -> Result<()> {
@@ -73,14 +81,19 @@ struct Boot {
     // send extra fields to other builds during seamless handover or recovery.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     login_tun: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    directory_v1: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receiving_v1: Option<String>,
 }
 impl Boot {
     fn initial(lock: &File, after_update: bool, silent: bool, uri: bool) -> Self {
         Self { protocol: PROTOCOL, pid:std::process::id(), lock:lock.as_raw_handle() as usize,
-            after_update, silent, uri, resume:false, login_tun:false }
+            after_update, silent, uri, resume:false, login_tun:false, directory_v1:true, receiving_v1:None }
     }
     fn next(&self) -> Self {
-        Self { after_update:true, silent:false, uri:false, resume:true, login_tun:false, ..*self }
+        Self { after_update:true, silent:false, uri:false, resume:true, login_tun:false,
+            directory_v1:false, receiving_v1:None, ..*self }
     }
 }
 
@@ -107,6 +120,8 @@ pub(crate) fn desktop() -> Result<(),String> { child::run() }
 #[cfg(not(feature="preview"))]
 pub(crate) fn offline_check() -> Result<()> {
     worker_wire::offline_check()?;
+    owner::check_transfer_resume()?;
+    direct::check()?;
     lab::check()
 }
 #[cfg(not(feature="preview"))]

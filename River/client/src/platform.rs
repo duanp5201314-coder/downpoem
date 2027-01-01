@@ -41,6 +41,8 @@ use winreg::{enums::*, RegKey, RegValue};
 
 type Result<T> = std::result::Result<T, String>;
 
+pub(crate) mod cross_notice;
+
 pub struct Instance {
     show: OwnedHandle,
     _lock: OwnedHandle,
@@ -96,7 +98,13 @@ fn instance_with_name(id: &str, show: bool) -> Result<Option<Instance>> {
         let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, signal.as_ptr()) };
         if !event.is_null() {
             let show = unsafe { OwnedHandle::from_raw_handle(event) };
+            // Only a second, interactive launch can offer its installed path.
+            // A hint never authorizes a switch and carries no app arguments.
+            let notice = if !cfg!(any(test, feature="preview"))
+                && std::env::args_os().len() == 1 { cross_notice::offer() } else { None };
             if unsafe { SetEvent(show.as_raw_handle()) } != 0 {
+                drop(lock);
+                if let Some(notice) = notice { notice.wait(); }
                 return Ok(None);
             }
         }
@@ -705,6 +713,8 @@ fn tray_timer_cleanup_is_local_and_idempotent() {
 }
 
 mod end_session;
+#[cfg(not(feature = "preview"))]
+pub(crate) use end_session::SHUTDOWN_WAIT_MS;
 mod hotkeys;
 #[cfg(not(feature = "preview"))]
 pub(crate) use hotkeys::check_copy_shortcut;
@@ -897,7 +907,14 @@ impl Tray {
         copy_text(owner, &env_command(port, shell))
     }
 
-    pub(crate) fn watch_session_end(&mut self, finish: Box<dyn FnOnce()>) -> bool {
+    pub(crate) fn shutdown_cleanup(&self) -> Option<bool> {
+        self.end.as_ref().map(|watch| watch.enabled())
+    }
+    pub(crate) fn set_shutdown_cleanup(&mut self, value: bool) -> std::result::Result<(), &'static str> {
+        self.end.as_mut().ok_or("关机通知尚未就绪。")?.set_enabled(value)
+    }
+
+    pub(crate) fn watch_session_end(&mut self, finish: crate::worker::EndNotice) -> bool {
         if self.end.is_some() {
             return true;
         }
@@ -919,6 +936,9 @@ impl Tray {
     }
 
     pub(crate) fn sync(&mut self, snap: &TraySnapshot) {
+        if let Some(watch) = &self.end {
+            watch.set_tun(snap.running && snap.tun);
+        }
         if self.last.as_ref() == Some(snap) {
             return;
         }
@@ -1181,6 +1201,14 @@ impl Windows {
         }
         String::from_utf16(&words).map_err(|_| UNSUPPORTED.into())
     }
+}
+
+// Read-only. A foreign system proxy or PAC would keep steering traffic
+// to the previous core, even after Windows has accepted River's routes.
+pub(crate) fn takeover_proxy_free() -> bool {
+    let reader = Windows { journal: PathBuf::new() };
+    reader.read().is_ok_and(|s| s.enabled.unwrap_or(0) == 0)
+        && matches!(reader.has_pac(), Ok(false))
 }
 
 impl Backend for Windows {

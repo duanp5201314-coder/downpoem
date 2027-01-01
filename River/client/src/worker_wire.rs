@@ -55,6 +55,10 @@ pub(crate) fn offline_check() -> Result<()> {
     use crate::{api::Traffic, meter::Counters, platform::ProxyState, tunnel::ServiceCaps};
     use std::time::Instant;
     for command in [
+        Command::Takeover {
+            action: crate::takeover::Action::Confirm(42), slot: 1,
+            choices: Default::default(), exe: "offline".into(), yaml: "fixture".into(), port: 17890,
+        },
         Command::Start {
             slot: 3,
             choices: Default::default(),
@@ -79,6 +83,8 @@ pub(crate) fn offline_check() -> Result<()> {
         Event::TunCaps(ServiceCaps::all()),
         Event::CacheFlushed("已清理 DNS 缓存。"),
         Event::Proxy(ProxyState::On),
+        Event::Takeover(crate::takeover::Status::Eligible(42)),
+        Event::Takeover(crate::takeover::Status::Failed(crate::takeover::Recovery::Restored)),
         Event::Connections(73, Err("内核返回的连接格式异常")),
     ] {
         let bytes = encode_event(&event)?;

@@ -506,6 +506,9 @@ fn growing_port_table_is_not_a_negative_owner_observation() {
 pub(crate) fn adapter_identity(alias: &str) -> Result<Option<(String, bool)>> {
     Ok(adapter_row(alias)?.map(|link| (link.guid, link.up)))
 }
+pub(crate) fn adapter_luid(alias: &str) -> Result<Option<(u64, bool, bool)>> {
+    Ok(adapter_row(alias)?.map(|link| (link.luid, link.up, link.inactive)))
+}
 fn adapter_row(alias: &str) -> Result<Option<LinkRow>> {
     ensure!(
         alias.is_ascii() && !alias.is_empty() && !alias.contains('\0'),

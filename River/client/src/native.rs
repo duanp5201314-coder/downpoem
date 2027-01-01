@@ -569,6 +569,7 @@ impl Shell<'_> {
         let Some(view) = &mut self.view else { return };
         view.may_retain(Instant::now(), self.app.updating_overview());
         let mut show = self.instance.requested();
+        if show { self.app.check_directory_notice(); }
         while let Some(action) = self.app.action() {
             match action {
                 TrayAction::Show => show = true,
@@ -666,6 +667,11 @@ impl ApplicationHandler for Shell<'_> {
                     view.window.set_minimized(true);
                     view.sync_minimized(self.app);
                 }
+            }
+            // A user close was already handled by CloseRequested. Losing
+            // the replacement window unexpectedly must never send EXIT.
+            WindowEvent::Destroyed if self.app.has_directory_origin() => {
+                self.fail(events,"交接后的窗口意外关闭，正在恢复原窗口。".into());
             }
             WindowEvent::Destroyed => events.exit(),
             // A WM_PAINT may be damage from another window, a display

@@ -39,6 +39,12 @@ fn account(name: &str, bytes: u64, total: &mut u64) -> Result<()> {
     Ok(())
 }
 
+/// Apply the same per-file bound when the picker pins a desktop image.
+pub(super) fn image_hash(file: &Input) -> Result<String> {
+    account("River.exe", file.size()?, &mut 0)?;
+    sha256(file.file())
+}
+
 fn index(name: &str) -> Result<usize> {
     FILES.iter().position(|&p| p == name).context("更新包包含未知路径")
 }
@@ -69,8 +75,16 @@ pub(super) fn verify(dir: &Path) -> Result<()> {
 // Include SHA256SUMS.txt itself, which can change even when only case or
 // newline conventions in the manifest differ.
 pub(super) fn inventory(dir: &Path) -> Result<(String, [String; FILES.len()])> {
+    let (digest, hashes, _) = pinned_inventory(dir)?;
+    Ok((digest, hashes))
+}
+
+/// Carry the exact handles used to compute the inventory through handover.
+pub(super) fn pinned_inventory(dir: &Path) -> Result<(String, [String; FILES.len()], Vec<Input>)> {
     let mut total = 0;
-    let list = Input::open(&dir.join(MANIFEST))?;
+    let files = FILES.iter().map(|name| Input::open(&dir.join(name)))
+        .collect::<Result<Vec<_>>>()?;
+    let list = &files[index(MANIFEST)?];
     account(MANIFEST, list.size()?, &mut total)?;
     let mut text = String::new();
     list.file().read_to_string(&mut text)?;
@@ -78,7 +92,7 @@ pub(super) fn inventory(dir: &Path) -> Result<(String, [String; FILES.len()])> {
     let mut hashes = std::array::from_fn(|_| String::new());
     for (i, (name, hash)) in FILES.into_iter().zip(manifest(&text)?).enumerate() {
         hashes[i] = if let Some(expected) = hash {
-            let file = Input::open(&dir.join(name))?;
+            let file = &files[i];
             account(name, file.size()?, &mut total)?;
             let measured = sha256(file.file())?;
             ensure!(measured.eq_ignore_ascii_case(expected), "发行文件校验失败");
@@ -87,7 +101,7 @@ pub(super) fn inventory(dir: &Path) -> Result<(String, [String; FILES.len()])> {
             digest.clone()
         };
     }
-    Ok((digest, hashes))
+    Ok((digest, hashes, files))
 }
 
 fn entry_index(raw: &[u8], prefix: &str, mode: Option<u32>) -> Result<usize> {
@@ -98,27 +112,16 @@ fn entry_index(raw: &[u8], prefix: &str, mode: Option<u32>) -> Result<usize> {
     index(name)
 }
 
-pub(super) fn extract(
-    zip_path: &Path,
-    expected_digest: &str,
+fn archive_layout(
+    archive: &mut zip::ZipArchive<&fs::File>,
     root_name: &str,
-    out: &Path,
-) -> Result<String> {
+) -> Result<Vec<(&'static str, u64)>> {
     ensure!(
         !root_name.is_empty() && root_name.len() <= 128
             && root_name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
             && !matches!(root_name, "." | ".."),
         "更新包目录名无效"
     );
-    let source = Input::open(zip_path)?;
-    let mut file = source.file();
-    ensure!(
-        (1..=256 * MIB).contains(&source.size()?)
-            && sha256(&mut file)?.eq_ignore_ascii_case(expected_digest),
-        "下载文件校验失败"
-    );
-    file.rewind()?;
-    let mut archive = zip::ZipArchive::new(file)?;
     ensure!(
         archive.len() == FILES.len() && archive.offset() == 0
             && !archive.has_duplicate_names() && !archive.has_overlapping_entries()?,
@@ -140,6 +143,43 @@ pub(super) fn extract(
         account(FILES[slot], member.size(), &mut total)?;
         entries.push((FILES[slot], member.size()));
     }
+    Ok(entries)
+}
+
+/// Compare a publisher-authenticated, pinned ZIP with an existing installation.
+/// Share the extractor's path, entry type and size rules. Never extract to disk.
+pub(super) fn matches_archive(
+    source: &Input,
+    root_name: &str,
+    hashes: &[String; FILES.len()],
+) -> Result<()> {
+    let mut file = source.file();
+    file.rewind()?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    for (i, (name, size)) in archive_layout(&mut archive, root_name)?.into_iter().enumerate() {
+        let mut reader = archive.by_index(i)?.take(size + 1);
+        let hash = sha256(&mut reader)?;
+        ensure!(reader.limit() == 1 && hash == hashes[index(name)?], "本地目录与签名发行包不一致");
+    }
+    Ok(())
+}
+
+pub(super) fn extract(
+    zip_path: &Path,
+    expected_digest: &str,
+    root_name: &str,
+    out: &Path,
+) -> Result<String> {
+    let source = Input::open(zip_path)?;
+    let mut file = source.file();
+    ensure!(
+        (1..=256 * MIB).contains(&source.size()?)
+            && sha256(&mut file)?.eq_ignore_ascii_case(expected_digest),
+        "下载文件校验失败"
+    );
+    file.rewind()?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    let entries = archive_layout(&mut archive, root_name)?;
 
     // Create only fresh directories and files. Keep directory handles pinned
     // until the manifest and every extracted file have been checked.
@@ -185,6 +225,8 @@ pub(super) fn offline_check() -> Result<()> {
     }
     let mut total = 512 * MIB;
     ensure!(account("River.exe", 1, &mut total).is_err());
+    ensure!(account("River.exe", 0, &mut 0).is_err());
+    ensure!(account("River.exe", 160 * MIB + 1, &mut 0).is_err());
     ensure!(account(MANIFEST, 4097, &mut 0).is_err());
     Ok(())
 }

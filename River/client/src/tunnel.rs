@@ -25,6 +25,8 @@ pub(crate) mod guard;
 #[allow(dead_code)]
 mod host;
 mod pipe;
+mod takeover;
+pub(crate) use takeover::Attempt as TakeoverAttempt;
 pub use access::available;
 pub(crate) use grant::{
     checked_profile as checked_service_profile, validate_profile as validate_service_profile,
@@ -472,6 +474,7 @@ impl FirstLoss {
 /// so a late reply can never be interpreted as a different response.
 pub struct Session {
     pipe: Arc<Channel>,
+    start_budget: takeover::Budget,
     receiver: Mutex<mpsc::Receiver<Reply>>,
     pub ended: Arc<Signal>,
     quit: Arc<Signal>,
@@ -490,8 +493,76 @@ fn start_frame(yaml: &str, port: u16) -> Vec<u8> {
     raw
 }
 
+fn takeover_authorized(grant: &grant::Grant, user: &str, yaml: &str, port: u16) -> Result<()> {
+    ensure!(grant.owner == user, "RiverTun 未授权当前账户。");
+    ensure!(grant.port == port, "RiverTun 未授权当前端口。");
+    ensure!(!yaml.is_empty() && yaml.len() <= MAX_PROFILE, "配置大小超出服务限制。");
+    // Check the exact bytes destined for start_frame, before parsing or normalizing.
+    ensure!(grant.accepts(port, yaml.as_bytes()), "无法确认当前配置已获 RiverTun 授权。");
+    validate_service_profile(yaml).map_err(|_| anyhow::anyhow!("当前配置未通过 RiverTun 服务校验。"))
+}
+
+/// Read-only eligibility check while Meta is still active. Passing this neither
+/// starts RiverTun nor replaces the checks made by Session::start and the host.
+pub(crate) fn takeover_preflight(yaml: &str, port: u16) -> Result<()> {
+    let grant = grant::Grant::read().map_err(|_| anyhow::anyhow!("无法读取有效的 RiverTun 授权。"))?;
+    let user = grant::identity().map_err(|_| anyhow::anyhow!("无法确认当前 Windows 账户。"))?;
+    takeover_authorized(&grant, &user, yaml, port)?;
+    let svc = access::Sc::service(SERVICE_START | SERVICE_QUERY_STATUS)
+        .map_err(|_| anyhow::anyhow!("无法确认 RiverTun 查询和启动权限。"))?
+        .context("未找到 RiverTun 服务。")?;
+    guard::takeover_check(&svc, false)
+}
+
+/// Require evidence of a stopped, existing service and a retired adapter
+/// before the caller considers restoring Meta. No service control or IPC.
+pub(crate) fn takeover_released(attempt: TakeoverAttempt) -> Result<()> {
+    let svc = access::Sc::service(SERVICE_QUERY_STATUS)
+        .map_err(|_| anyhow::anyhow!("无法查询 RiverTun 服务。"))?
+        .context("未找到 RiverTun 服务。")?;
+    use TakeoverAttempt::*;
+    match attempt {
+        Idle => {}
+        Submitted => guard::takeover_wait_unconnected(&svc, None)?,
+        Observed(pid) => guard::takeover_wait_unconnected(&svc, Some(pid))?,
+        Connected(pid) => guard::takeover_wait_stopped(&svc, pid)?,
+        Changed => bail!("RiverTun 服务进程已变化。"),
+    }
+    guard::takeover_check(&svc, true)
+}
+
+pub(crate) fn takeover_running(attempt: TakeoverAttempt) -> Result<()> {
+    let svc = access::Sc::service(SERVICE_QUERY_STATUS)?.context(SERVICE_REQUIRED)?;
+    let status = svc.status()?;
+    ensure!(attempt.running(status.dwCurrentState, status.dwProcessId), "RiverTun 进程或状态已变化。");
+    Ok(())
+}
+
+pub(crate) fn takeover_adapter_clear() -> Result<()> {
+    let svc = access::Sc::service(SERVICE_QUERY_STATUS)?.context(SERVICE_REQUIRED)?;
+    guard::takeover_check(&svc, false)
+}
+
+/// Last quick fence after the peer's potentially slow replies. Never initiate
+/// a transition while the local service is running or changing state.
+pub(crate) fn takeover_idle() -> Result<()> {
+    let svc = access::Sc::service(SERVICE_QUERY_STATUS)?.context(SERVICE_REQUIRED)?;
+    ensure!(svc.status()?.dwCurrentState == SERVICE_STOPPED, "RiverTun 服务状态已变化。");
+    Ok(())
+}
+
 impl Session {
     fn start(yaml: &str, port: u16, check: &guard::LaunchCheck) -> Result<Arc<Self>> {
+        Self::launch(yaml, port, check, None)
+    }
+    fn launch(
+        yaml: &str,
+        port: u16,
+        check: &guard::LaunchCheck,
+        mut attempt: Option<&mut TakeoverAttempt>,
+    ) -> Result<Arc<Self>> {
+        let start_budget = takeover::Budget::new(attempt.is_some(), Instant::now());
+        let deadline = start_budget.pending();
         ensure!(
             !yaml.is_empty() && yaml.len() <= MAX_PROFILE,
             "配置大小超出服务限制"
@@ -501,6 +572,12 @@ impl Session {
         let token = crate::engine::random_secret()?;
         let nonce = wide(&token);
         let args = [nonce.as_ptr()];
+        // Leave the complete two-second observation window available before
+        // entering the atomic final preflight and SCM submission.
+        if let Some(end) = deadline {
+            ensure!(end.saturating_duration_since(Instant::now()) > Duration::from_secs(2),
+                "接管服务预检已超时。");
+        }
         // The last bounded read inside service_window checks Meta followed by
         // the full SCM tuple. Keep the commit directly adjacent to submission.
         check.preflight(|| guard::before_service_start(&svc, check))?;
@@ -512,9 +589,16 @@ impl Session {
                 .raw_os_error()
                 .unwrap_or_default()
         );
+        if let Some(slot) = attempt.as_deref_mut() {
+            *slot = TakeoverAttempt::Submitted;
+        }
         let limit = Instant::now() + Duration::from_secs(12);
+        let limit = deadline.map_or(limit, |end| end.min(limit));
         let mut last_connect = None;
         let channel = loop {
+            if deadline.is_some() {
+                ensure!(!check.closed() && Instant::now() < limit, "已取消接管或等待服务超时。");
+            }
             let status = svc.status()?;
             if status.dwCurrentState == SERVICE_STOPPED {
                 return Err(handshake_failure(
@@ -524,8 +608,16 @@ impl Session {
                 ));
             }
             if status.dwCurrentState == SERVICE_RUNNING && status.dwProcessId != 0 {
+                if let Some(slot) = attempt.as_deref_mut() {
+                    slot.observe(status.dwProcessId)?;
+                }
                 match Channel::client(&token, status.dwProcessId) {
-                    Ok(c) => break c,
+                    Ok(c) => {
+                        if let Some(slot) = attempt.as_deref_mut() {
+                            *slot = TakeoverAttempt::Connected(status.dwProcessId);
+                        }
+                        break c;
+                    }
                     Err(e) => last_connect = Some(e.to_string()),
                 }
             }
@@ -538,26 +630,36 @@ impl Session {
             }
             thread::sleep(Duration::from_millis(50))
         };
+        if deadline.is_some() {
+            ensure!(!check.closed(), guard::Cancelled);
+            guard::check_meta()?;
+        }
         let raw = start_frame(yaml, port);
         channel
-            .write(&raw, &[])
+            .write_until(&raw, &[], deadline)
             .map_err(|e| handshake_io("发送配置", e, &svc))?;
         drop(raw);
         let handshake = channel
-            .read(8192, &[], 45000)
+            .read_until(8192, &[], 45000, deadline)
             .map_err(|e| handshake_io("等待就绪", e, &svc))?;
         let caps = match serde_json::from_slice::<Reply>(&handshake).context("TUN 握手无效")? {
             Reply::Ready => ServiceCaps::default(),
             Reply::ReadyV2(caps) => caps,
             Reply::Failure(message) => {
-                let _ = channel.write(b"ack", &[]);
+                let _ = channel.write_until(b"ack", &[], deadline);
                 bail!("{}", start_rejection(&message))
             }
             _ => bail!("TUN 服务版本不匹配"),
         };
-        Self::connected(channel, caps)
+        Self::connected_with_budget(channel, caps, start_budget)
     }
+    #[cfg(test)]
     fn connected(channel: Channel, caps: ServiceCaps) -> Result<Arc<Self>> {
+        Self::connected_with_budget(channel, caps, takeover::Budget::new(false, Instant::now()))
+    }
+    fn connected_with_budget(
+        channel: Channel, caps: ServiceCaps, start_budget: takeover::Budget,
+    ) -> Result<Arc<Self>> {
         let pipe = Arc::new(channel);
         let ended = Arc::new(Signal::new(true)?);
         let quit = Arc::new(Signal::new(true)?);
@@ -589,6 +691,7 @@ impl Session {
             })?;
         Ok(Arc::new(Self {
             pipe,
+            start_budget,
             receiver: Mutex::new(rx),
             ended,
             quit,
@@ -613,11 +716,15 @@ impl Session {
             .lock()
             .map_err(|_| anyhow::anyhow!("无法访问 TUN 连接"))?;
         ensure!(self.usable(), "{}", self.loss.message());
-        if self.pipe.write(&buf, &[self.quit.raw()]).is_err() {
+        let deadline = self.start_budget.for_request(matches!(r, Request::Stop), Instant::now());
+        if self.pipe.write_until(&buf, &[self.quit.raw()], deadline).is_err() {
             let reason = self.loss.record(Loss::Write);
             self.quit.set();
             bail!("{reason}")
         }
+        let timeout = deadline.map_or(timeout, |end| {
+            timeout.min(end.saturating_duration_since(Instant::now()))
+        });
         let reply = match rx.recv_timeout(timeout) {
             Ok(b) => b,
             Err(reason) => {
@@ -648,7 +755,9 @@ impl Session {
         let result = self.call(Request::Stop).and_then(stop_reply);
         self.quit.set();
         // A timed-out pipe must be dropped before the host can see EOF.
-        if result.is_err() {
+        // A failed takeover waits for its pinned SCM PID after every local
+        // channel has dropped. Do not wait a second time with this pipe open.
+        if result.is_err() || self.start_budget.pending().is_some() {
             return result;
         }
         let until = Instant::now() + Duration::from_secs(5);
@@ -760,6 +869,8 @@ fn start_authorized_session(
 
 #[cfg(not(feature = "preview"))]
 pub(crate) fn check_start_messages() -> Result<()> {
+    pipe::check_transfer_budget()?;
+    takeover::check()?;
     crate::activity::check_tun_history()?;
     for stage in ["读取内核版本", "读取路由模式", "读取策略组", "读取切换后的策略组", "恢复节点选择"] {
         for loss in [Loss::Read, Loss::Write, Loss::Timeout, Loss::InvalidReply] {
@@ -801,6 +912,16 @@ pub(crate) fn check_start_messages() -> Result<()> {
         allow_profiles: Vec::new(),
     };
     ensure!(grant_v2.caps().reload && grant_v2.caps().diagnostics && grant_v2.caps().memory);
+    takeover_authorized(&grant, &grant.owner, original, 17890)?;
+    ensure!(takeover_authorized(&grant, "S-1-5-21-1-2-3-1001", original, 17890).is_err());
+    ensure!(takeover_authorized(&grant, &grant.owner, original, 17891).is_err());
+    let normalized = original.replace("\r\n", "\n");
+    ensure!(takeover_authorized(&grant, &grant.owner, &normalized, 17890).is_err());
+    takeover_authorized(&grant_v2, &grant_v2.owner, &normalized, 17890)?;
+    // Even a broad V2 grant cannot bypass service validation or leak its input.
+    let invalid = takeover_authorized(&grant_v2, &grant_v2.owner, "private-marker: [", 17890)
+        .unwrap_err();
+    ensure!(invalid.chain().count() == 1 && invalid.to_string() == "当前配置未通过 RiverTun 服务校验。");
     ensure!(grant_v2.accepts(17890, b"rules: ['MATCH,DIRECT']\n"));
     ensure!(!grant_v2.accepts(17891, b"rules: ['MATCH,DIRECT']\n"));
     let v2_wire = serde_json::to_vec(&Reply::ReadyV2(grant_v2.caps()))?;
@@ -1008,6 +1129,33 @@ fn only_known_adapter_transition_can_retry() {
 }
 
 impl Control {
+    fn check_tun(exe: &Path) -> Result<()> {
+        ensure!(!cfg!(feature = "preview"), "预览模式禁止开启 TUN");
+        guard::check_meta()?;
+        ensure!(
+            crate::bundle::bundled(exe),
+            "按需服务使用已授权的独立内核，请在设置中恢复随附内核"
+        );
+        Ok(())
+    }
+
+    // Unlike an ordinary manual start, do not queue a second attempt while
+    // another client's TUN is down. A rejected request goes to recovery.
+    pub(crate) fn start_takeover(
+        exe: &Path, yaml: &str, port: u16, check: &guard::LaunchCheck,
+        attempt: &mut TakeoverAttempt,
+    ) -> Result<(Life, Self)> {
+        ensure!(*attempt == TakeoverAttempt::Idle && !check.closed(), guard::Cancelled);
+        Self::check_tun(exe)?;
+        let session = Session::launch(yaml, port, check, Some(attempt))?;
+        Ok((Life::Service(session.clone()), Self::Service(session)))
+    }
+    pub(crate) fn commit_takeover(&self) -> Result<()> {
+        let Self::Service(session) = self else { bail!("接管需要 RiverTun。") };
+        ensure!(session.usable(), "TUN 服务已断开。");
+        session.start_budget.commit(Instant::now())
+    }
+
     pub fn start_with_lan(
         exe: &Path,
         dir: &Path,
@@ -1018,13 +1166,8 @@ impl Control {
         retrying: impl FnOnce(),
     ) -> Result<(Life, Self)> {
         if let Some(check) = launch {
-            ensure!(!cfg!(feature = "preview"), "预览模式禁止开启 TUN");
-            guard::check_meta()?;
-            ensure!(
-                crate::bundle::bundled(exe),
-                "按需服务使用已授权的独立内核，请在设置中恢复随附内核"
-            );
-            // Only Session::start can request a TUN. It must obtain a handle
+            Self::check_tun(exe)?;
+            // Only Session::launch can request a TUN. It must obtain a handle
             // to an existing service before submitting a start request.
             let session = start_authorized_session(yaml, port, check, retrying)?;
             return Ok((Life::Service(session.clone()), Self::Service(session)));

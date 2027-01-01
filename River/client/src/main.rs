@@ -64,6 +64,7 @@ mod signal;
 #[cfg(not(feature = "preview"))]
 mod trial;
 mod login_tun;
+mod takeover;
 mod tunnel;
 mod user_data;
 mod worker;
@@ -81,6 +82,22 @@ fn main() {
     // user's configuration, even when a required asset is missing.
     {
         let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    #[cfg(not(feature = "preview"))]
+    if let Some(mode @ ("--check-cross" | "--check-cross-source" | "--check-cross-target" | "--check-cross-recover"))
+        = args.first().and_then(|s| s.to_str())
+    {
+        if args.len() == 1 {
+            match continuity::cross_check(mode) {
+                Ok(()) => {
+                    if mode == "--check-cross" { println!("River · offline cross OK"); }
+                    std::process::exit(0);
+                }
+                Err(e) if mode == "--check-cross" => eprintln!("offline cross: {e:#}"),
+                Err(_) => {}
+            }
+        }
+        std::process::exit(2);
+    }
     #[cfg(not(feature = "preview"))]
     if args.first().is_some_and(|v| v == "--check-seamless-files") {
         if args.len()==1 {
@@ -153,6 +170,8 @@ fn main() {
                 ("session-end", platform::check_end_session),
                 ("display", app::River::check_start_state),
                 ("login-tun", login_tun::offline_check),
+                ("takeover", takeover::offline_check),
+                ("takeover-ui", app::River::check_takeover_panel),
                 ("copy-shortcut", platform::check_copy_shortcut),
                 ("protocol-ownership", platform::check_clash_scheme_policy),
                 ("preview-redaction", engine::check_preview_redaction),

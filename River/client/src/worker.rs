@@ -70,6 +70,14 @@ impl Wake {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Command {
+    Takeover {
+        action: crate::takeover::Action,
+        slot: usize,
+        choices: crate::selections::Choices,
+        exe: PathBuf,
+        yaml: String,
+        port: u16,
+    },
     Start {
         slot: usize,
         choices: crate::selections::Choices,
@@ -141,6 +149,7 @@ pub enum Command {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Event {
+    Takeover(crate::takeover::Status),
     Ready(String, String, bool),
     TunCaps(crate::tunnel::ServiceCaps),
     Memory(u64),
@@ -293,14 +302,19 @@ pub(crate) fn check_start_state() -> Result<()> {
     let (notify, queue) = mpsc::channel();
     let budget = std::cell::Cell::new(0);
     notify.send(Command::ReadTunStatus(79)).map_err(|_| anyhow!("queue"))?;
-    request_end(&gate, &notify, None, |ms| budget.set(ms));
+    request_end(&gate, &notify, None, END_BUDGET_MS, |ms| budget.set(ms));
     ensure!(gate.closed() && budget.get() == 1800);
     ensure!(matches!(queue.try_recv(), Ok(Command::ReadTunStatus(79))));
     ensure!(matches!(queue.try_recv(), Ok(Command::Quit)) && queue.try_recv().is_err());
     drop(queue);
     let disconnected = LaunchCheck::default();
-    request_end(&disconnected, &notify, None, |_| budget.set(0));
+    request_end(&disconnected, &notify, None, END_BUDGET_MS, |_| budget.set(0));
     ensure!(disconnected.closed() && budget.get() == 1800);
+    let enhanced = LaunchCheck::default();
+    let (stop_tx, stop_rx) = mpsc::channel();
+    request_end(&enhanced, &stop_tx, None, 4000, |ms| budget.set(ms));
+    ensure!(enhanced.closed() && budget.get() == 4000);
+    ensure!(matches!(stop_rx.try_recv(), Ok(Command::Quit)) && stop_rx.try_recv().is_err());
     let during = LaunchCheck::default();
     let mut pending = MissingInfo { version: true, mode: true, remaining: 2 };
     let second = std::cell::Cell::new(0);
@@ -396,11 +410,15 @@ pub struct Worker {
 // Shorter than the Windows end-session grace period. A busy worker or a
 // delayed service must never extend this wait, join the UI or cause a kill.
 pub(crate) const END_BUDGET_MS: u32 = 1800;
+// True means that the owner finished attempting cleanup. It does not
+// certify the external service, the system proxy or any adapter state.
+pub(crate) type EndNotice = Box<dyn FnOnce(u32) -> bool>;
 
 fn request_end(
     launch: &LaunchCheck,
     queue: &Sender<Command>,
     wake: Option<&Signal>,
+    budget_ms: u32,
     wait: impl FnOnce(u32),
 ) {
     launch.close();
@@ -408,7 +426,7 @@ fn request_end(
         if let Some(signal) = wake {
             signal.set();
         }
-        wait(END_BUDGET_MS);
+        wait(budget_ms);
     }
 }
 
@@ -416,19 +434,21 @@ impl Worker {
     pub(crate) fn link_lost(&self) -> bool {
         self.link.as_ref().is_some_and(crate::continuity::Link::lost)
     }
-    pub(crate) fn end_notifier(&self) -> Option<Box<dyn FnOnce()>> {
+    pub(crate) fn end_notifier(&self) -> Option<EndNotice> {
         use std::os::windows::io::{AsHandle, AsRawHandle};
-        if let Some(link) = &self.link { return Some(link.end_notifier()); }
+        if let Some(link) = &self.link { return Some(link.session_notifier()); }
         // A duplicate of our own thread handle remains valid independently
         // of field drop order. It signals after proxy restore and Life::drop.
         let task = self.task.as_ref()?.as_handle().try_clone_to_owned().ok()?;
         let queue = self.tx.clone();
         let launch = self.launch.clone();
         let wake = self.notify.clone();
-        Some(Box::new(move || {
-            request_end(&launch, &queue, wake.as_deref(), |ms| {
-                let _ = crate::signal::wait(&[task.as_raw_handle()], ms);
+        Some(Box::new(move |budget_ms| {
+            let mut finished = false;
+            request_end(&launch, &queue, wake.as_deref(), budget_ms, |ms| {
+                finished = matches!(crate::signal::wait(&[task.as_raw_handle()], ms), Ok(Some(0)));
             });
+            finished
         }))
     }
 
@@ -660,6 +680,8 @@ fn run(
         emit(Event::Proxy(proxy.state()));
         emit(Event::Error(e));
     }
+    use crate::takeover::{self, Status as TransferStatus};
+    let mut pending_transfer: Option<takeover::Offer> = None;
     let mut running: Option<Runtime> = None;
     let mut last = Instant::now();
     let mut failures = 0;
@@ -746,6 +768,7 @@ fn run(
             Ok(Command::Foreground(visible, epoch)) => {
                 sample_epoch = epoch;
                 if !visible {
+                    pending_transfer = None;
                     crate::api::traffic_pool::forget();
                 }
                 foreground = visible;
@@ -785,6 +808,43 @@ fn run(
                 emit(Event::Done);
             }
             Ok(cmd) => {
+                // A probe can never be promoted to a normal Start. A later,
+                // explicit confirmation consumes the worker's one-use offer.
+                let mut transfer = None;
+                let cmd = match cmd {
+                    Command::Takeover { action, slot, choices, exe, yaml, port } => {
+                        let result = if !foreground || running.is_some() || proxy.state()!=ProxyState::Off {
+                            pending_transfer = None;
+                            Err(anyhow!("当前正在使用其他会话，已取消接管。"))
+                        } else {
+                            takeover::prepare(&mut pending_transfer, takeover::Request {
+                                action, slot, exe: &exe, yaml: &yaml, port,
+                            }, &launch)
+                        };
+                        match result {
+                            Ok(Some(offer)) => {
+                                transfer = Some(offer);
+                                Command::Start { slot, choices, exe, yaml, port, tun:true, allow_lan:false }
+                            }
+                            Ok(None) => {
+                                if let Some(offer) = pending_transfer.as_ref() {
+                                    emit(Event::Takeover(TransferStatus::Eligible(offer.id())));
+                                }
+                                emit(Event::Done);
+                                continue;
+                            }
+                            Err(e) => {
+                                emit(Event::Takeover(TransferStatus::Blocked(e.to_string())));
+                                emit(Event::Done);
+                                continue;
+                            }
+                        }
+                    }
+                    other => {
+                        pending_transfer = None;
+                        other
+                    }
+                };
                 let start = match &cmd {
                     Command::Start { tun, .. } => Some(*tun),
                     _ => None,
@@ -804,15 +864,22 @@ fn run(
                             ensure!(running.is_none(), "内核已经在运行");
                             ensure!(!launch.closed(), Cancelled);
                             let core_dir = profiles::core_dir(&dir, &exe);
-                            let (mut engine, api) = Control::start_with_lan(
-                                &exe,
-                                &core_dir,
-                                &yaml,
-                                port,
-                                allow_lan,
-                                tun.then_some(launch.as_ref()),
-                                || emit(Event::TunRetry),
-                            )?;
+                            let (mut engine, api) = if let Some(tx) = &mut transfer {
+                                emit(Event::Takeover(TransferStatus::Releasing));
+                                tx.release(&launch)?;
+                                emit(Event::Takeover(TransferStatus::Starting));
+                                tx.start_tun(&exe, &yaml, &launch)?
+                            } else {
+                                Control::start_with_lan(
+                                    &exe,
+                                    &core_dir,
+                                    &yaml,
+                                    port,
+                                    allow_lan,
+                                    tun.then_some(launch.as_ref()),
+                                    || emit(Event::TunRetry),
+                                )?
+                            };
                             ensure!(!launch.closed(), Cancelled);
                             let version =
                                 startup_value(api.version(), engine.interruption(), "内核版本")?;
@@ -855,6 +922,12 @@ fn run(
                             }
                             let caps = api.caps();
                             let initial_mem = if caps.memory { api.memory().ok() } else { None };
+                            if let Some(tx) = &mut transfer {
+                                emit(Event::Takeover(TransferStatus::Verifying));
+                                tx.verify(&launch)?;
+                                ensure!(engine.interruption().is_none() && !launch.closed(), Cancelled);
+                                api.commit_takeover()?;
+                            }
                             running = Some(Runtime {
                                 tun,
                                 slot,
@@ -868,6 +941,9 @@ fn run(
                                 mode.unwrap_or_default(),
                                 tun,
                             ));
+                            if transfer.is_some() {
+                                emit(Event::Takeover(TransferStatus::Connected));
+                            }
                             if tun {
                                 emit(Event::TunCaps(caps));
                             }
@@ -1271,7 +1347,14 @@ fn run(
                     if running.is_none() {
                         crate::api::traffic_pool::forget();
                     }
-                    if replacement_started && running.is_none() {
+                    if let Some(tx) = transfer {
+                        // All temporary engines in the closure have dropped.
+                        // Never infer release from an error message or StopAck.
+                        emit(Event::Takeover(TransferStatus::Recovering));
+                        let result = if running.is_none() { tx.rollback() }
+                            else { takeover::Recovery::Uncertain };
+                        emit(Event::Takeover(TransferStatus::Failed(result)));
+                    } else if replacement_started && running.is_none() {
                         for event in failed_replacement(e.to_string(), || {
                             let _ = proxy.disable();
                             proxy.state()
