@@ -53,6 +53,7 @@ fn expand_selected(
     if !yaml.contains("-providers") && !yaml.contains('\\') {
         return Ok(yaml.to_owned());
     }
+    crate::yaml_guard::check(yaml)?;
     let mut doc: Value = serde_yaml::from_str(yaml.trim_start_matches('\u{feff}'))
         .map_err(|_| anyhow!("无法解析本地 YAML 配置，请检查文件格式"))?;
     doc.apply_merge()
@@ -219,6 +220,7 @@ pub(crate) fn payload(raw: &str, proxies: bool, text: bool) -> Result<Value> {
             .map(Value::from)
             .collect::<Vec<_>>()
     } else {
+        crate::yaml_guard::check(raw)?;
         let mut doc: Value =
             serde_yaml::from_str(raw).map_err(|_| anyhow!("本地提供者文件不是有效的 YAML"))?;
         doc.apply_merge()

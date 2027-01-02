@@ -51,6 +51,7 @@ pub(crate) struct Preview {
 fn parse(text: &str) -> Result<Preview> {
     // A struct deserializer can also accept an ordered sequence. Require a
     // mapping, read only explicit top-level keys and never expand YAML merges.
+    crate::yaml_guard::check(text)?;
     let obj: Mapping = serde_yaml::from_str(text.trim_start_matches('\u{feff}'))?;
     let theme = match obj.get("theme_mode") {
         None | Some(Value::Null) => None,

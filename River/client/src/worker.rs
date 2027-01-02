@@ -69,7 +69,7 @@ pub enum Command {
         yaml: String,
         port: u16,
         tun: bool,
-        allow_lan: bool,
+        lan_password: Option<String>,
     },
     Reload {
         slot: usize,
@@ -77,7 +77,7 @@ pub enum Command {
         exe: PathBuf,
         yaml: String,
         close_connections: bool,
-        allow_lan: bool,
+        lan_password: Option<String>,
     },
     Restart {
         slot: usize,
@@ -85,7 +85,7 @@ pub enum Command {
         exe: PathBuf,
         yaml: String,
         port: u16,
-        allow_lan: bool,
+        lan_password: Option<String>,
     },
     Stop,
     ReadTunStatus(u64),
@@ -751,7 +751,7 @@ fn run(
                             yaml,
                             port,
                             tun,
-                            allow_lan,
+                            lan_password,
                         } => {
                             ensure!(running.is_none(), "内核已经在运行");
                             ensure!(!launch.closed(), Cancelled);
@@ -761,7 +761,7 @@ fn run(
                                 &core_dir,
                                 &yaml,
                                 port,
-                                allow_lan,
+                                lan_password.as_deref(),
                                 tun.then_some(launch.as_ref()),
                                 || emit(Event::TunRetry),
                             )?;
@@ -850,7 +850,7 @@ fn run(
                             exe,
                             yaml,
                             close_connections,
-                            allow_lan,
+                            lan_password,
                         } => {
                             ensure!(!launch.closed(), Cancelled);
                             let core = running.as_mut().context("请先启动内核")?;
@@ -877,7 +877,7 @@ fn run(
                                     verified.path(),
                                     &core_dir,
                                     &yaml,
-                                    allow_lan,
+                                    lan_password.as_deref(),
                                 )?;
                                 ensure!(!launch.closed(), Cancelled);
                                 local.reload_config(&encoded)?;
@@ -911,7 +911,7 @@ fn run(
                             exe,
                             yaml,
                             port,
-                            allow_lan,
+                            lan_password,
                         } => {
                             ensure!(!launch.closed(), Cancelled);
                             let previous = running.as_ref().context("原会话已结束，请重新启动内核。")?;
@@ -940,7 +940,7 @@ fn run(
                                 &core_dir,
                                 &yaml,
                                 port,
-                                allow_lan,
+                                lan_password.as_deref(),
                                 None,
                                 || {},
                             )?;

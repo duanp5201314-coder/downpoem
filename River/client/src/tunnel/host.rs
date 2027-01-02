@@ -409,6 +409,26 @@ mod tests {
         assert!(!g.accepts(12345, b"rules: [MATCH] "));
     }
     #[test]
+    fn v2_reload_accepts_only_listed_profiles() {
+        let (pinned, listed, other) = (b"rules: [A]", b"rules: [B]", b"rules: [C]");
+        let mut g = access::Grant {
+            owner: String::new(),
+            profile: access::digest(pinned).unwrap(),
+            protocol: PROTOCOL_V2,
+            port: 12345,
+            allow_reload: true,
+            allow_diagnostics: false,
+            allow_profiles: Vec::new(),
+        };
+        assert!(g.accepts(12345, pinned));
+        assert!(!g.accepts(12345, listed) && !g.accepts(12345, other));
+        g.allow_profiles = vec![access::digest(listed).unwrap().to_ascii_uppercase()];
+        assert!(g.accepts(12345, pinned) && g.accepts(12345, listed));
+        assert!(!g.accepts(12345, other) && !g.accepts(12346, listed));
+        g.protocol = PROTOCOL;
+        assert!(!g.accepts(12345, listed));
+    }
+    #[test]
     fn restricted_rpc() {
         for s in [
             r#""Exec""#,

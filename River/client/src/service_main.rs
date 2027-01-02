@@ -9,6 +9,7 @@ mod local_file;
 mod loopback;
 mod portable_config;
 mod signal;
+mod yaml_guard;
 #[path = "tunnel/service.rs"]
 mod tunnel;
 

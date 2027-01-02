@@ -344,7 +344,7 @@ fn worker_rejects_port_conflict_then_proxies_socks() -> Result<()> {
         yaml: PROFILE.to_owned(),
         port,
         tun: false,
-        allow_lan: false,
+        lan_password: None,
     };
     let receive = || {
         worker
@@ -504,7 +504,7 @@ fn two_profiles_same_group_restore_independently() -> Result<()> {
             yaml: before.clone(),
             port,
             tun: false,
-            allow_lan: false,
+            lan_password: None,
             slot,
             choices: lib.selected_profile().unwrap().choices.clone()
         }));

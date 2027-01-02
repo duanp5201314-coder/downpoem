@@ -801,8 +801,9 @@ pub(crate) fn check_start_messages() -> Result<()> {
         allow_profiles: Vec::new(),
     };
     ensure!(grant_v2.caps().reload && grant_v2.caps().diagnostics && grant_v2.caps().memory);
-    ensure!(grant_v2.accepts(17890, b"rules: ['MATCH,DIRECT']\n"));
-    ensure!(!grant_v2.accepts(17891, b"rules: ['MATCH,DIRECT']\n"));
+    ensure!(grant_v2.accepts(17890, original.as_bytes()));
+    ensure!(!grant_v2.accepts(17891, original.as_bytes()));
+    ensure!(!grant_v2.accepts(17890, b"rules: ['MATCH,DIRECT']\n"));
     let v2_wire = serde_json::to_vec(&Reply::ReadyV2(grant_v2.caps()))?;
     ensure!(matches!(
         serde_json::from_slice::<Reply>(&v2_wire)?,
@@ -1013,7 +1014,7 @@ impl Control {
         dir: &Path,
         yaml: &str,
         port: u16,
-        allow_lan: bool,
+        lan_password: Option<&str>,
         launch: Option<&guard::LaunchCheck>,
         retrying: impl FnOnce(),
     ) -> Result<(Life, Self)> {
@@ -1031,7 +1032,7 @@ impl Control {
         }
         let verified = crate::bundle::verified_core(exe)?;
         crate::profiles::prepare_geo(verified.path(), dir)?;
-        let e = Engine::start_local(verified.path(), dir, yaml, port, allow_lan)?;
+        let e = Engine::start_local(verified.path(), dir, yaml, port, lan_password)?;
         let api = Api::new(e.api_port, &e.secret)?.for_polling();
         Ok((Life::Local(e), Self::Local(api)))
     }

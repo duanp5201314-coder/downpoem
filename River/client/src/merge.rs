@@ -52,6 +52,7 @@ pub fn apply(doc: &mut Value, source: &str) -> Result<()> {
 /// Shared bounded parser for a base profile and its Merge overrides.
 pub(crate) fn parse_mapping(source: &str) -> Result<Value> {
     ensure!(source.len() <= MAX_TEXT, "配置不能超过 16 MiB");
+    crate::yaml_guard::check_tags(source)?;
     let doc = Reader {
         size: &mut Size::default(),
         depth: 0,

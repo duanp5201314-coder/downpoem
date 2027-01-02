@@ -1217,7 +1217,7 @@ impl River {
                         ui,
                         p,
                         if self.lib.allow_lan {
-                            "监听 0.0.0.0（局域网可达，控制器仍限 127.0.0.1）"
+                            "监听 0.0.0.0（局域网凭密码可达，控制器仍限 127.0.0.1）"
                         } else {
                             "仅监听 127.0.0.1"
                         },
@@ -1228,14 +1228,23 @@ impl River {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_enabled_ui(!port_locked, |ui| {
                             if switch(ui, p, self.lib.allow_lan).clicked() {
-                                let next = !self.lib.allow_lan;
-                                if self.change(|l| l.allow_lan = next) {
+                                let saved = if self.lib.allow_lan {
+                                    self.change(|l| l.allow_lan = false)
+                                } else if crate::engine::valid_lan_password(&self.lib.lan_password) {
+                                    self.change(|l| l.allow_lan = true)
+                                } else {
+                                    self.enable_lan_with_new_password()
+                                };
+                                if saved {
                                     self.note("已保存局域网设置，下次启动普通代理时生效。", false);
                                 }
                             }
                         });
                     });
                 });
+                if self.lib.allow_lan {
+                    self.lan_credentials(ui, p, port_locked);
+                }
                 dim(
                     ui,
                     p,
@@ -1565,7 +1574,7 @@ impl River {
                     ui,
                     p,
                     if ready {
-                        "已找到 RiverTun。支持 v1 兼容授权与 v2 增强授权（热重载 / 诊断 / 缓存 / 内存）。手动停止时会等待网卡释放。"
+                        "已找到 RiverTun。支持 v1 兼容授权与 v2 增强授权（热重载 / 诊断 / 缓存 / 内存）。启动和热重载只接受授权中列出的配置。手动停止时会等待网卡释放。"
                     } else {
                         "未找到可用的 RiverTun。TUN 需要已授权的服务，普通代理可独立运行。"
                     },
@@ -1690,6 +1699,41 @@ Get-FileHash -Algorithm SHA256 -LiteralPath 'C:\Program Files\RiverTun\RiverTun.
     }
 }
 impl River {
+    fn lan_credentials(&mut self, ui: &mut Ui, p: Palette, locked: bool) {
+        let shown = Id::new("lan_password_shown");
+        let mut reveal = ui.data(|d| d.get_temp(shown).unwrap_or(false));
+        ui.horizontal_wrapped(|ui| {
+            dim(ui, p, "用户名");
+            ui.strong(crate::engine::LAN_USER);
+            dim(ui, p, "密码");
+            if reveal {
+                ui.monospace(&self.lib.lan_password);
+            } else {
+                ui.label("••••••••••••••••");
+            }
+            if ui.small_button(if reveal { "隐藏" } else { "显示" }).clicked() {
+                reveal = !reveal;
+                ui.data_mut(|d| d.insert_temp(shown, reveal));
+            }
+            if ui.small_button("复制密码").clicked() {
+                ui.ctx().copy_text(self.lib.lan_password.clone());
+                self.note("已复制局域网访问密码", false);
+            }
+            if ui
+                .add_enabled(!locked, Button::new("重新生成").small())
+                .on_hover_text("旧密码在下次启动普通代理后失效，其他设备需要改填新密码。")
+                .clicked()
+                && self.enable_lan_with_new_password()
+            {
+                self.note("已更换局域网访问密码，下次启动普通代理时生效。", false);
+            }
+        });
+        dim(
+            ui,
+            p,
+            "其他设备需要用此用户名和密码连接 HTTP / SOCKS5 代理，本机无需填写。局域网内的代理流量和密码不加密，请只在可信网络中开启。",
+        );
+    }
     fn open_verge(&mut self, index: std::path::PathBuf) {
         if self.importing || self.busy || self.tun_running() || self.editor.is_some() {
             return;
