@@ -183,19 +183,13 @@ impl Grant {
         if hash.eq_ignore_ascii_case(&self.profile) {
             return true;
         }
-        if self.protocol == PROTOCOL_V2 {
-            if self
+        // allow_reload only permits the operation. An empty list adds no
+        // profiles, it must never stand for "any configuration".
+        self.protocol == PROTOCOL_V2
+            && self
                 .allow_profiles
                 .iter()
                 .any(|h| h.eq_ignore_ascii_case(&hash))
-            {
-                return true;
-            }
-            if self.allow_reload && self.allow_profiles.is_empty() {
-                return true;
-            }
-        }
-        false
     }
 }
 fn reject_file_refs(v: &serde_yaml::Value) -> Result<()> {
