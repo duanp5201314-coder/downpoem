@@ -65,6 +65,7 @@ mod trial;
 mod tunnel;
 mod user_data;
 mod worker;
+mod yaml_guard;
 
 fn main() {
     // Check the token even when an elevated parent bypasses the UAC prompt.

@@ -535,6 +535,7 @@ pub(crate) fn read_index(index: &Path) -> Result<Catalog> {
         crate::inline_files::open_checked(index)
             .context("未找到 Clash Verge 订阅索引，可改用本地文件导入")?,
     )?;
+    crate::yaml_guard::check(&text)?;
     let idx: Index = serde_yaml::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|_| anyhow!("原版索引格式不兼容，请用文件导入"))?;
     let folder = dir.join("profiles");

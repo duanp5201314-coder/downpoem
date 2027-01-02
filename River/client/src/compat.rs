@@ -81,6 +81,7 @@ fn unique<'a>(mut candidates: impl Iterator<Item = &'a Item>) -> Result<Option<&
 }
 
 pub(crate) fn parse(text: &str) -> Result<Index> {
+    crate::yaml_guard::check(text)?;
     serde_yaml::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|_| anyhow!("原版配置索引格式有误"))
 }

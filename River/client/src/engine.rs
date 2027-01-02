@@ -55,6 +55,7 @@ pub(crate) fn normalize(yaml: &str) -> Result<Value> {
         yaml.len() <= MAX_BYTES,
         "配置过大，请选择小于 16 MiB 的 YAML 文件"
     );
+    crate::yaml_guard::check(yaml)?;
     // serde_yaml errors sometimes include source lines with node passwords.
     let mut src: Value =
         serde_yaml::from_str(yaml.trim_start_matches('\u{feff}')).map_err(|e| {
