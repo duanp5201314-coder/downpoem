@@ -387,12 +387,13 @@ pub(crate) fn offline_check() -> anyhow::Result<()> {
     let preview = crate::engine::preview_runtime_yaml(
         "proxies: [{name: A, type: ss, server: 1.1.1.1, port: 443, cipher: aes-128-gcm, password: SECRET_TOKEN}]\nrules: ['MATCH,A']\n",
         17890,
-        true,
+        Some("abcdefghijkmnpqr"),
         false,
         false,
     )?;
     anyhow::ensure!(
         !preview.contains("SECRET_TOKEN")
+            && !preview.contains("abcdefghijkmnpqr")
             && preview.contains("<redacted>")
             && preview.contains("allow-lan: true")
             && preview.contains("127.0.0.1:0")

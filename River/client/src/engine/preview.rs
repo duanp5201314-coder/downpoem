@@ -1,5 +1,5 @@
 //! Display-only copy. Never use the masked document to start or reload a core.
-use super::{encode_config_with, normalize};
+use super::{encode_config_with, normalize, LAN_USER};
 use anyhow::{bail, ensure, Result};
 use serde_yaml::Value;
 
@@ -76,7 +76,7 @@ fn mask(value: &mut Value) -> Result<()> {
 pub(crate) fn preview_runtime_yaml(
     yaml: &str,
     port: u16,
-    allow_lan: bool,
+    lan_password: Option<&str>,
     tun: bool,
     reveal_secrets: bool,
 ) -> Result<String> {
@@ -84,7 +84,14 @@ pub(crate) fn preview_runtime_yaml(
     if !reveal_secrets {
         mask(&mut cfg)?;
     }
-    encode_config_with(cfg, port, 0, "<runtime-secret>", tun, allow_lan)
+    let rendered = encode_config_with(cfg, port, 0, "<runtime-secret>", tun, lan_password)?;
+    Ok(match lan_password.filter(|_| !reveal_secrets && !tun) {
+        Some(password) => rendered.replace(
+            &format!("{LAN_USER}:{password}"),
+            &format!("{LAN_USER}:<redacted>"),
+        ),
+        None => rendered,
+    })
 }
 
 /// Offline regression checks with synthetic data only.
@@ -112,7 +119,7 @@ dns:
   nameserver: ['https://example.invalid/CANARY_DNS', 'https%3A%2F%2Fexample.invalid%2FCANARY_ENCODED']
   fallback: ['//example.invalid/CANARY_REL', '?q=CANARY_Q', '-----BEGIN PRIVATE KEY----- CANARY_PEM']
 "#;
-    let display = |input: &str, reveal| preview_runtime_yaml(input, 7890, false, true, reveal);
+    let display = |input: &str, reveal| preview_runtime_yaml(input, 7890, None, true, reveal);
     let hidden = display(sample, false)?;
     ensure!(!hidden.contains("CANARY") && hidden.contains("<redacted>"));
     let doc: Value = serde_yaml::from_str(&hidden)?;
@@ -121,6 +128,11 @@ dns:
     let shown = display(sample, true)?;
     ensure!(shown.matches("CANARY").count() == sample.matches("CANARY").count());
     ensure!(shown.contains("<runtime-secret>"));
+    let lan_password = "abcdefghijkmnpqr";
+    let lan = |reveal| preview_runtime_yaml("rules: ['MATCH,DIRECT']", 7890, Some(lan_password), false, reveal);
+    let hidden = lan(false)?;
+    ensure!(!hidden.contains(lan_password) && hidden.contains("river:<redacted>"));
+    ensure!(lan(true)?.contains(&format!("river:{lan_password}")));
     for invalid in [
         "rules: [MATCH]\nhosts: {'https://example.invalid/CANARY': localhost}",
         "proxies: [CANARY",

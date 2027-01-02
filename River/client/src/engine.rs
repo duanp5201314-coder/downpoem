@@ -264,7 +264,7 @@ fn encode_config(
     secret: &str,
     tun: bool,
 ) -> Result<String> {
-    encode_config_with(cfg, port, api_port, secret, tun, false)
+    encode_config_with(cfg, port, api_port, secret, tun, None)
 }
 
 fn encode_config_with(
@@ -273,12 +273,25 @@ fn encode_config_with(
     api_port: u16,
     secret: &str,
     tun: bool,
-    allow_lan: bool,
+    lan_password: Option<&str>,
 ) -> Result<String> {
-    let lan = allow_lan && !tun;
+    let lan_password = lan_password.filter(|_| !tun);
+    let lan = lan_password.is_some();
     cfg["mixed-port"] = Value::from(port);
     cfg["allow-lan"] = Value::from(lan);
     cfg["bind-address"] = Value::from(if lan { "*" } else { "127.0.0.1" });
+    if let Some(password) = lan_password {
+        ensure!(
+            valid_lan_password(password),
+            "局域网访问密码无效，请在设置中重新生成，或关闭局域网连接"
+        );
+        cfg["authentication"] =
+            Value::Sequence(vec![Value::from(format!("{LAN_USER}:{password}"))]);
+        // The Windows system proxy cannot carry credentials, so this computer
+        // stays exempt. Every other client must sign in.
+        cfg["skip-auth-prefixes"] =
+            Value::Sequence(vec![Value::from("127.0.0.1/8"), Value::from("::1/128")]);
+    }
     // Controller is ALWAYS bound strictly to loopback regardless of allow-lan.
     cfg["external-controller"] = Value::from(format!("{LOCAL}:{api_port}"));
     cfg["secret"] = Value::from(secret);
@@ -305,8 +318,28 @@ mod preview;
 #[allow(unused_imports)] // The service shares engine.rs without the desktop preview.
 pub(crate) use preview::{check_preview_redaction, preview_runtime_yaml};
 
+pub(crate) const LAN_USER: &str = "river";
+const LAN_PASSWORD_LEN: usize = 16;
+// 32 symbols that are easy to tell apart, since the password is typed on phones.
+const LAN_ALPHABET: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
+
+pub(crate) fn random_lan_password() -> Result<String> {
+    Ok(random_bytes::<LAN_PASSWORD_LEN>()?
+        .iter()
+        .map(|b| LAN_ALPHABET[usize::from(b & 31)] as char)
+        .collect())
+}
+
+pub(crate) fn valid_lan_password(password: &str) -> bool {
+    password.len() == LAN_PASSWORD_LEN && password.bytes().all(|b| LAN_ALPHABET.contains(&b))
+}
+
 pub(crate) fn random_secret() -> Result<String> {
-    let mut bytes = [0u8; 32];
+    Ok(hex_32(&random_bytes()?))
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N]> {
+    let mut bytes = [0u8; N];
     // SAFETY: the buffer is live and exactly the size passed to CNG.
     let status = unsafe {
         BCryptGenRandom(
@@ -316,8 +349,8 @@ pub(crate) fn random_secret() -> Result<String> {
             BCRYPT_USE_SYSTEM_PREFERRED_RNG,
         )
     };
-    ensure!(status >= 0, "Windows 无法生成控制器密钥");
-    Ok(hex_32(&bytes))
+    ensure!(status >= 0, "Windows 无法生成随机密钥");
+    Ok(bytes)
 }
 
 pub(crate) fn hex_32(bytes: &[u8; 32]) -> String {
@@ -977,11 +1010,18 @@ fn cancelled_start_cannot_reach_filesystem_or_process_launch() {
 impl Engine {
     #[allow(dead_code)]
     pub fn start(exe: &Path, dir: &Path, yaml: &str, port: u16, tun: bool) -> Result<Self> {
-        Self::from_config_with_lan(exe, dir, normalize(yaml)?, port, tun, false, || Ok(()))
+        Self::from_config_with_lan(exe, dir, normalize(yaml)?, port, tun, None, || Ok(()))
     }
 
-    pub fn start_local(exe: &Path, dir: &Path, yaml: &str, port: u16, allow_lan: bool) -> Result<Self> {
-        Self::from_config_with_lan(exe, dir, normalize(yaml)?, port, false, allow_lan, || Ok(()))
+    /// A LAN password opens the mixed port to the network. None keeps it on loopback.
+    pub fn start_local(
+        exe: &Path,
+        dir: &Path,
+        yaml: &str,
+        port: u16,
+        lan_password: Option<&str>,
+    ) -> Result<Self> {
+        Self::from_config_with_lan(exe, dir, normalize(yaml)?, port, false, lan_password, || Ok(()))
     }
 
     pub(crate) fn from_config(
@@ -992,7 +1032,7 @@ impl Engine {
         tun: bool,
         check: impl Fn() -> Result<()>,
     ) -> Result<Self> {
-        Self::from_config_with_lan(exe, dir, cfg, port, tun, false, check)
+        Self::from_config_with_lan(exe, dir, cfg, port, tun, None, check)
     }
 
     fn from_config_with_lan(
@@ -1001,11 +1041,12 @@ impl Engine {
         cfg: Value,
         port: u16,
         tun: bool,
-        allow_lan: bool,
+        lan_password: Option<&str>,
         check: impl Fn() -> Result<()>,
     ) -> Result<Self> {
         check()?;
-        let lan = allow_lan && !tun;
+        let lan_password = lan_password.filter(|_| !tun);
+        let lan = lan_password.is_some();
         ensure!(
             exe.is_file() && exe.is_absolute(),
             "请选择本机 Mihomo 内核可执行文件"
@@ -1022,8 +1063,14 @@ impl Engine {
         let control = TcpListener::bind((LOCAL, 0)).context("无法分配本机控制器端口")?;
         let api_port = control.local_addr()?.port();
         let secret = random_secret()?;
-        let config =
-            std::sync::Arc::new(encode_config_with(cfg, port, api_port, &secret, tun, lan)?);
+        let config = std::sync::Arc::new(encode_config_with(
+            cfg,
+            port,
+            api_port,
+            &secret,
+            tun,
+            lan_password,
+        )?);
         check()?;
         {
             let mut validator = ManagedChild::spawn(exe, dir, config.clone(), true)?;
@@ -1116,7 +1163,7 @@ impl Engine {
         exe: &Path,
         dir: &Path,
         yaml: &str,
-        allow_lan: bool,
+        lan_password: Option<&str>,
     ) -> Result<String> {
         ensure!(!self.tun, "TUN 模式暂不支持热重载，请先停止 TUN");
         ensure!(
@@ -1126,7 +1173,14 @@ impl Engine {
         ensure!(dir.is_absolute(), "内核数据目录应为绝对路径");
         std::fs::create_dir_all(dir).context("无法创建内核专用目录")?;
         let cfg = normalize(yaml)?;
-        let encoded = encode_config_with(cfg, self.mixed, self.api_port, &self.secret, false, allow_lan)?;
+        let encoded = encode_config_with(
+            cfg,
+            self.mixed,
+            self.api_port,
+            &self.secret,
+            false,
+            lan_password,
+        )?;
         let config = std::sync::Arc::new(encoded.clone());
         let mut validator = ManagedChild::spawn(exe, dir, config, true)?;
         let deadline = Instant::now() + Duration::from_secs(12);
@@ -1157,7 +1211,7 @@ impl Engine {
         ensure!(dir.is_absolute(), "内核数据目录应为绝对路径");
         std::fs::create_dir_all(dir).context("无法创建内核专用目录")?;
         let encoded =
-            encode_config_with(cfg, self.mixed, self.api_port, &self.secret, true, false)?;
+            encode_config_with(cfg, self.mixed, self.api_port, &self.secret, true, None)?;
         let config = std::sync::Arc::new(encoded.clone());
         let mut validator = ManagedChild::spawn(exe, dir, config, true)?;
         let deadline = Instant::now() + Duration::from_secs(12);
@@ -1261,6 +1315,41 @@ proxies: [{name: 节点选择, type: direct}]
         assert_eq!(cfg["secret"], "fresh");
         assert_eq!(cfg["proxy-groups"][0]["name"], "节点选择·");
         assert_eq!(cfg["rules"][0], "MATCH,节点选择·");
+    }
+
+    #[test]
+    fn lan_listener_always_requires_a_generated_password() {
+        let source = format!("{SAMPLE}authentication: ['guest:guest']\nskip-auth-prefixes: ['0.0.0.0/0']\n");
+        let build = |tun, lan| -> Result<Value> {
+            let text = encode_config_with(normalize(&source)?, 17890, 44444, "fresh", tun, lan)?;
+            Ok(serde_yaml::from_str(&text)?)
+        };
+        let password = random_lan_password().unwrap();
+        assert!(valid_lan_password(&password));
+        assert_ne!(password, random_lan_password().unwrap());
+        let open = build(false, Some(&password)).unwrap();
+        assert_eq!(open["allow-lan"], true);
+        assert_eq!(open["bind-address"], "*");
+        assert_eq!(open["external-controller"], "127.0.0.1:44444");
+        assert_eq!(
+            open["authentication"],
+            Value::Sequence(vec![Value::from(format!("river:{password}"))])
+        );
+        assert_eq!(
+            open["skip-auth-prefixes"],
+            Value::Sequence(vec![Value::from("127.0.0.1/8"), Value::from("::1/128")])
+        );
+        for bad in ["", "short", "river:password!!", "0000000000000000"] {
+            let error = build(false, Some(bad)).unwrap_err().to_string();
+            assert!(error.contains("密码无效"));
+        }
+        // Loopback and TUN sessions keep serving the system proxy without credentials.
+        for local in [build(false, None).unwrap(), build(true, Some(&password)).unwrap()] {
+            assert_eq!(local["allow-lan"], false);
+            assert_eq!(local["bind-address"], "127.0.0.1");
+            assert!(local.get("authentication").is_none());
+            assert!(local.get("skip-auth-prefixes").is_none());
+        }
     }
 
     #[test]

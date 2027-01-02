@@ -1014,7 +1014,7 @@ impl Control {
         dir: &Path,
         yaml: &str,
         port: u16,
-        allow_lan: bool,
+        lan_password: Option<&str>,
         launch: Option<&guard::LaunchCheck>,
         retrying: impl FnOnce(),
     ) -> Result<(Life, Self)> {
@@ -1032,7 +1032,7 @@ impl Control {
         }
         let verified = crate::bundle::verified_core(exe)?;
         crate::profiles::prepare_geo(verified.path(), dir)?;
-        let e = Engine::start_local(verified.path(), dir, yaml, port, allow_lan)?;
+        let e = Engine::start_local(verified.path(), dir, yaml, port, lan_password)?;
         let api = Api::new(e.api_port, &e.secret)?.for_polling();
         Ok((Life::Local(e), Self::Local(api)))
     }

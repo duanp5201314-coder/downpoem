@@ -268,6 +268,13 @@ impl River {
             clash_scheme,
             hotkey_statuses,
         );
+        if app.lib.allow_lan && !crate::engine::valid_lan_password(&app.lib.lan_password) {
+            // Libraries saved before LAN access had a password. Other devices stop
+            // working until they sign in, so keep this notice until it is dismissed.
+            if app.enable_lan_with_new_password() && app.message.is_none() {
+                app.note("局域网连接现在需要用户名和密码，请在设置中查看后填入其他设备。", true);
+            }
+        }
         app.sync_proxy_policy(false);
         app.sync_tray();
         app
@@ -441,6 +448,19 @@ impl River {
             }
         }
     }
+    /// Both values are saved together, so LAN access is never on without a password.
+    pub(crate) fn enable_lan_with_new_password(&mut self) -> bool {
+        match crate::engine::random_lan_password() {
+            Ok(password) => self.change(|lib| {
+                lib.allow_lan = true;
+                lib.lan_password = password;
+            }),
+            Err(e) => {
+                self.note(format!("未能生成局域网访问密码。{e}"), true);
+                false
+            }
+        }
+    }
     pub(crate) fn sync_tray(&mut self) {
         let can_switch_profile = !self.tun_locked();
         let can_close_all = self.can_close_all();
@@ -524,7 +544,7 @@ impl River {
         match crate::engine::preview_runtime_yaml(
             &raw,
             self.lib.port,
-            self.lib.allow_lan,
+            self.lib.lan_access(),
             tun,
             reveal,
         ) {
@@ -715,7 +735,7 @@ impl River {
                     exe: self.lib.exe.clone(),
                     yaml,
                     close_connections: self.lib.auto_close_connections,
-                    allow_lan: self.lib.allow_lan,
+                    lan_password: self.lib.lan_access().map(str::to_owned),
                 });
             }
             Err(e) => self.note(e.to_string(), true),
@@ -744,7 +764,7 @@ impl River {
                 exe: self.lib.exe.clone(),
                 yaml,
                 port: self.lib.port,
-                allow_lan: self.lib.allow_lan,
+                lan_password: self.lib.lan_access().map(str::to_owned),
             }),
             Err(_) => self.note("生成配置失败，未重启当前内核。请检查配置和扩展。", true),
         }
@@ -991,7 +1011,7 @@ impl River {
                 yaml,
                 port: self.lib.port,
                 tun: self.tun,
-                allow_lan: self.lib.allow_lan && !self.tun,
+                lan_password: self.lib.lan_access().filter(|_| !self.tun).map(str::to_owned),
             }),
             Err(_) => {
                 if self.tun {
